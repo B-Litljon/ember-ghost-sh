@@ -1,0 +1,7 @@
+/target
+*.swp
+.DS_Store
+llm_reports/
+bench-local.md
+*.cast
+*.mp4

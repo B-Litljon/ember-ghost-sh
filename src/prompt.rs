@@ -1,0 +1,338 @@
+use std::collections::VecDeque;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::profiler::EnvProfile;
+
+const MAX_HISTORY_TURNS: usize = 6;
+const HEAD_LINES: usize = 8;
+const TAIL_LINES: usize = 8;
+const MAX_STREAM_CHARS: usize = 600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RiskLevel {
+    #[serde(rename = "s", alias = "safe")]
+    Safe,
+    #[serde(rename = "m", alias = "moderate")]
+    Moderate,
+    #[serde(rename = "d", alias = "destructive")]
+    Destructive,
+}
+
+impl RiskLevel {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Safe => "SAFE",
+            Self::Moderate => "MOD",
+            Self::Destructive => "DESTRUCTIVE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhostPrediction {
+    #[serde(rename = "c", alias = "cmd")]
+    pub cmd: String,
+    #[serde(rename = "r", alias = "risk")]
+    pub risk: RiskLevel,
+    #[serde(rename = "w", alias = "why")]
+    pub why: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommandRecord {
+    pub cmd: String,
+    pub exit_code: i32,
+    pub stdout_snippet: String,
+    pub stderr_snippet: String,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RollingHistory {
+    turns: VecDeque<CommandRecord>,
+}
+
+impl RollingHistory {
+    pub fn push(&mut self, cmd: String, exit_code: i32, stdout: &str, stderr: &str) -> usize {
+        if self.turns.len() >= MAX_HISTORY_TURNS {
+            self.turns.pop_front();
+        }
+        let (clean_cmd, c1) = crate::safety::redact_secrets(&cmd);
+        let (clean_out, c2) = crate::safety::redact_secrets(stdout);
+        let (clean_err, c3) = crate::safety::redact_secrets(stderr);
+        self.turns.push_back(CommandRecord {
+            cmd: clean_cmd,
+            exit_code,
+            stdout_snippet: truncate_head_tail(&clean_out, HEAD_LINES, TAIL_LINES, MAX_STREAM_CHARS),
+            stderr_snippet: truncate_head_tail(&clean_err, HEAD_LINES, TAIL_LINES, MAX_STREAM_CHARS),
+        });
+        c1 + c2 + c3
+    }
+
+    pub fn len(&self) -> usize {
+        self.turns.len()
+    }
+
+    pub fn format_compact(&self) -> String {
+        if self.turns.is_empty() {
+            return "none".to_string();
+        }
+        let mut out = String::new();
+        for (idx, turn) in self.turns.iter().enumerate() {
+            out.push_str(&format!(
+                "#{} $ {} -> exit={}\n",
+                idx + 1,
+                turn.cmd,
+                turn.exit_code
+            ));
+            if !turn.stdout_snippet.is_empty() {
+                out.push_str("  out: ");
+                out.push_str(&turn.stdout_snippet.replace('\n', "\n       "));
+                out.push('\n');
+            }
+            if !turn.stderr_snippet.is_empty() {
+                out.push_str("  err: ");
+                out.push_str(&turn.stderr_snippet.replace('\n', "\n       "));
+                out.push('\n');
+            }
+        }
+        out
+    }
+}
+
+pub fn build_static_prefix(profile: &EnvProfile) -> String {
+    format!(
+        r#"ROLE: Ghost-Text Shell Synthesizer. Convert natural-language terminal intent into ONE executable Bash one-liner using ONLY tools present in INSTALLED_TOOLS or POSIX builtins.
+
+OUTPUT CONTRACT (strict JSON only, no markdown):
+{{"c":"<command>","r":"<s|m|d>","w":"<max 8 words>"}}
+
+RISK RUBRIC:
+- "s": read-only inspection, listing, searching, non-intrusive network queries.
+- "m": creates/writes files, installs packages, restarts services, active port scans, git commits.
+- "d": deletes/overwrites existing data, kills processes, resets git worktree, disk/partition ops.
+
+RULES:
+1. Prefer modern tools when listed in INSTALLED_TOOLS (e.g., `ip` over `ifconfig`, `ss` over `netstat`, `rg` over `grep`), and use exact syntax from [TOOL_DOCS] whenever provided.
+2. Resolve pronouns ("that subnet", "those PIDs", "that file", "last error") directly from [HIST] and [FILES].
+3. Single-line Bash syntax only; never wrap in backticks or add trailing newlines.
+4. Keep "w" <= 8 words.
+
+FEW-SHOT EXAMPLES:
+[HIST] none
+[INTENT] read networks available and list them back
+{{"c":"nmcli device wifi list","r":"s","w":"scan and list visible Wi-Fi networks"}}
+
+[HIST] #1 $ ip -4 -br addr show -> exit=0
+  out: lo UNKNOWN 127.0.0.1/8
+       wlan0 UP 192.168.1.42/24
+[INTENT] now scan that subnet without ping and save live IPs to hosts.txt
+{{"c":"nmap -sn -Pn 192.168.1.0/24 -oG - | awk '/Up$/{{print $2}}' > hosts.txt","r":"m","w":"no-ping host discovery saved to hosts.txt"}}
+
+[HIST] none
+[INTENT] show listening tcp and udp ports with process names
+{{"c":"ss -tulnp","r":"s","w":"list listening TCP/UDP sockets and processes"}}
+
+[HIST] none
+[INTENT] find files over 100mb under current dir sorted by size
+{{"c":"find . -type f -size +100M -exec du -h {{}} + | sort -hr","r":"s","w":"find and rank files exceeding 100MB"}}
+
+[HIST] none
+[INTENT] force delete build artifacts in target folder
+{{"c":"rm -rf ./target","r":"d","w":"recursively remove ./target directory"}}
+
+[ENV]
+{manifest}"#,
+        manifest = profile.to_static_manifest()
+    )
+}
+
+fn format_cwd_files(files: &[String], max_chars: usize) -> String {
+    if files.is_empty() {
+        return "none".to_string();
+    }
+    let mut out = String::new();
+    for (idx, item) in files.iter().enumerate() {
+        let sep = if idx == 0 { "" } else { ", " };
+        let extra = sep.len() + item.len();
+        if !out.is_empty() && out.len() + extra > max_chars.saturating_sub(14) {
+            let remaining = files.len() - idx;
+            if remaining > 0 {
+                out.push_str(&format!(", (+{remaining} more)"));
+            }
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(item);
+    }
+    if out.is_empty() {
+        files[0].chars().take(max_chars).collect()
+    } else {
+        out
+    }
+}
+
+fn format_tool_docs_block(tool_docs: &[crate::tools::ToolDoc]) -> String {
+    if tool_docs.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n[TOOL_DOCS]");
+    for doc in tool_docs {
+        out.push_str(&format!("\n### {} ({})\n{}", doc.key, doc.source, doc.summary));
+    }
+    out
+}
+
+pub fn build_dynamic_user_turn(
+    cwd: &Path,
+    git_branch: Option<&str>,
+    cwd_files: &[String],
+    tool_docs: &[crate::tools::ToolDoc],
+    history: &RollingHistory,
+    intent: &str,
+) -> String {
+    format!(
+        "[CWD] {}\n[GIT] {}\n[FILES] {}{}\n[HIST]\n{}\n[INTENT] {}",
+        cwd.display(),
+        git_branch.unwrap_or("none"),
+        format_cwd_files(cwd_files, 400),
+        format_tool_docs_block(tool_docs),
+        history.format_compact(),
+        intent.trim()
+    )
+}
+
+pub fn ghost_response_format() -> Value {
+    json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "ghost_cmd",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "c": { "type": "string" },
+                    "r": { "type": "string", "enum": ["s", "m", "d"] },
+                    "w": { "type": "string" }
+                },
+                "required": ["c", "r", "w"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+fn truncate_head_tail(raw: &str, head_n: usize, tail_n: usize, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let joined = if lines.len() <= head_n + tail_n {
+        trimmed.to_string()
+    } else {
+        let head = lines[..head_n].join("\n");
+        let tail = lines[lines.len() - tail_n..].join("\n");
+        format!(
+            "{}\n... [{} lines omitted] ...\n{}",
+            head,
+            lines.len() - (head_n + tail_n),
+            tail
+        )
+    };
+
+    if joined.chars().count() <= max_chars {
+        joined
+    } else {
+        let clipped: String = joined.chars().take(max_chars).collect();
+        format!("{}...[truncated]", clipped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_long_multiline_output_cleanly() {
+        let mut lines = Vec::new();
+        for i in 1..=30 {
+            lines.push(format!("line {}", i));
+        }
+        let raw = lines.join("\n");
+        let mut hist = RollingHistory::default();
+        hist.push("seq 1 30".into(), 0, &raw, "");
+        let formatted = hist.format_compact();
+        assert!(formatted.contains("line 1"));
+        assert!(formatted.contains("14 lines omitted"));
+        assert!(formatted.contains("line 30"));
+    }
+
+    #[test]
+    fn redacts_secrets_in_rolling_history() {
+        let mut hist = RollingHistory::default();
+        let count = hist.push(
+            "MODEL_API_KEY=secret_cmd_value_123 echo hi".into(),
+            0,
+            "HF_TOKEN=\"hf_1234567890abcdefghijklmnop\"",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.abcdef1234567890",
+        );
+        assert!(count >= 3);
+        let formatted = hist.format_compact();
+        assert!(!formatted.contains("secret_cmd_value_123"));
+        assert!(!formatted.contains("hf_1234567890abcdefghijklmnop"));
+        assert!(!formatted.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
+        assert!(formatted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn dynamic_user_turn_includes_bounded_files() {
+        let hist = RollingHistory::default();
+        let files: Vec<String> = (0..40).map(|i| format!("long_filename_entry_{i:02}.rs")).collect();
+        let turn = build_dynamic_user_turn(
+            Path::new("/tmp/proj"),
+            Some("main"),
+            &files,
+            &[],
+            &hist,
+            "inspect files",
+        );
+        assert!(turn.contains("[FILES] long_filename_entry_00.rs"));
+        assert!(!turn.contains("[TOOL_DOCS]"));
+        assert!(turn.contains("more)"));
+        let files_line = turn
+            .lines()
+            .find(|l| l.starts_with("[FILES] "))
+            .expect("missing [FILES] line");
+        assert!(files_line.len() <= 420);
+
+        let empty_turn = build_dynamic_user_turn(
+            Path::new("/tmp/proj"),
+            None,
+            &[],
+            &[],
+            &hist,
+            "ls",
+        );
+        assert!(empty_turn.contains("[FILES] none"));
+    }
+
+    #[test]
+    fn dynamic_user_turn_omits_or_includes_tool_docs() {
+        let hist = RollingHistory::default();
+        let bare = build_dynamic_user_turn(Path::new("/tmp"), None, &[], &[], &hist, "run job");
+        assert!(!bare.contains("[TOOL_DOCS]"));
+
+        let docs = vec![crate::tools::ToolDoc {
+            key: "agent-kb".into(),
+            source: "--help",
+            summary: "Usage: agent-kb query <text> --budget small|medium|deep".into(),
+        }];
+        let with_docs =
+            build_dynamic_user_turn(Path::new("/tmp"), None, &[], &docs, &hist, "search kb");
+        assert!(with_docs.contains("[TOOL_DOCS]\n### agent-kb (--help)\nUsage: agent-kb query"));
+    }
+}
