@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use futures::FutureExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::budget::{compute_call_cost_usd, BudgetLedger, CallSample, PersistedBudget};
 use crate::prompt::{
-    build_dynamic_user_turn, ghost_response_format, GhostPrediction, RollingHistory,
+    build_dynamic_user_turn_with_radar, ghost_response_format, GhostPrediction, RollingHistory,
 };
 
 const MAX_SAFE_PROMPT_TOKENS_EST: usize = 16_000;
@@ -469,9 +470,15 @@ impl OpenAiCompatSynthesizer {
         Duration::from_millis(self.cfg.debounce_ms)
     }
 
+    pub fn max_tokens_for_assist(&self) -> u32 {
+        self.cfg.max_tokens.max(512)
+    }
+
     async fn send_completion(
         &self,
+        instruction: &str,
         user_turn: &str,
+        max_tokens: u32,
         response_format: Option<Value>,
         cancel: &CancellationToken,
     ) -> Result<(reqwest::StatusCode, Vec<u8>, u64)> {
@@ -485,14 +492,14 @@ impl OpenAiCompatSynthesizer {
             messages: [
                 ChatMessage {
                     role: self.cfg.instruction_role,
-                    content: &self.static_prefix,
+                    content: instruction,
                 },
                 ChatMessage {
                     role: "user",
                     content: user_turn,
                 },
             ],
-            max_tokens: self.cfg.max_tokens,
+            max_tokens,
             reasoning_effort: self.cfg.reasoning_effort.as_deref(),
             response_format,
             chat_template_kwargs,
@@ -522,11 +529,14 @@ impl OpenAiCompatSynthesizer {
         Ok((status, raw_bytes.to_vec(), latency_ms))
     }
 
-    pub async fn predict(
+    pub async fn complete_json(
         &self,
+        instruction: &str,
         user_turn: &str,
+        schema: Value,
+        max_tokens_override: Option<u32>,
         cancel: &CancellationToken,
-    ) -> Result<(GhostPrediction, CallSample)> {
+    ) -> Result<(String, CallSample)> {
         if !self.is_configured() {
             let hint = match self.cfg.provider {
                 ProviderKind::MetaMuse => {
@@ -542,7 +552,8 @@ impl OpenAiCompatSynthesizer {
             bail!("{hint}");
         }
 
-        let approx_tokens = (self.static_prefix.len() + user_turn.len()) / 4;
+        let max_tokens = max_tokens_override.unwrap_or(self.cfg.max_tokens);
+        let approx_tokens = (instruction.len() + user_turn.len()) / 4;
         if approx_tokens > MAX_SAFE_PROMPT_TOKENS_EST {
             bail!(
                 "Context guardrail tripped (~{} est tokens exceeds {} limit)",
@@ -552,7 +563,7 @@ impl OpenAiCompatSynthesizer {
         }
 
         let (mut status, mut raw_bytes, mut latency_ms) = self
-            .send_completion(user_turn, Some((*self.schema_format).clone()), cancel)
+            .send_completion(instruction, user_turn, max_tokens, Some(schema), cancel)
             .await?;
 
         if !status.is_success()
@@ -560,8 +571,9 @@ impl OpenAiCompatSynthesizer {
             && matches!(status.as_u16(), 400 | 422)
             && !cancel.is_cancelled()
         {
-            (status, raw_bytes, latency_ms) =
-                self.send_completion(user_turn, None, cancel).await?;
+            (status, raw_bytes, latency_ms) = self
+                .send_completion(instruction, user_turn, max_tokens, None, cancel)
+                .await?;
         }
 
         if !status.is_success() {
@@ -583,17 +595,12 @@ impl OpenAiCompatSynthesizer {
             .as_deref()
             .ok_or_else(|| anyhow!("Empty choices[0].message.content"))?;
 
-        let mut prediction = parse_prediction_json(content).with_context(|| {
-            if finish_reason == Some("length") {
-                format!(
-                    "Truncated response (finish_reason=length, max_tokens={})",
-                    self.cfg.max_tokens
-                )
-            } else {
-                "Invalid GhostPrediction JSON".to_string()
-            }
-        })?;
-        crate::safety::apply_local_risk_guard(&mut prediction);
+        if finish_reason == Some("length") {
+            bail!(
+                "Truncated response (finish_reason=length, max_tokens={})",
+                max_tokens
+            );
+        }
 
         let prompt_tokens = parsed.usage.prompt_tokens;
         let mut cached_tokens = parsed
@@ -625,6 +632,28 @@ impl OpenAiCompatSynthesizer {
             latency_ms,
             cost_usd,
         };
+
+        Ok((content.to_string(), sample))
+    }
+
+    pub async fn predict(
+        &self,
+        user_turn: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(GhostPrediction, CallSample)> {
+        let (content, sample) = self
+            .complete_json(
+                &self.static_prefix,
+                user_turn,
+                (*self.schema_format).clone(),
+                None,
+                cancel,
+            )
+            .await?;
+
+        let mut prediction =
+            parse_prediction_json(&content).context("Invalid GhostPrediction JSON")?;
+        crate::safety::apply_local_risk_guard(&mut prediction);
 
         Ok((prediction, sample))
     }
@@ -685,6 +714,8 @@ pub fn spawn_debounce_worker(
             let synth = synthesizer.clone();
             let ledger = budget_ledger.clone();
             let tx = event_tx.clone();
+            let err_tx = event_tx.clone();
+            let worker_seq = job.seq;
             let debounce = if job.immediate {
                 Duration::ZERO
             } else {
@@ -692,93 +723,107 @@ pub fn spawn_debounce_worker(
             };
 
             tokio::spawn(async move {
-                if !debounce.is_zero() {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            let _ = tx.send(SynthEvent::DebouncedSkip);
-                            return;
+                let res = std::panic::AssertUnwindSafe(async move {
+                    if !debounce.is_zero() {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                let _ = tx.send(SynthEvent::DebouncedSkip);
+                                return;
+                            }
+                            _ = tokio::time::sleep(debounce) => {}
                         }
-                        _ = tokio::time::sleep(debounce) => {}
                     }
-                }
 
-                if let Err(err) = ledger.check_allowance() {
-                    let _ = tx.send(SynthEvent::CircuitTripped {
-                        message: err.to_string(),
-                    });
-                    return;
-                }
+                    if let Err(err) = ledger.check_allowance() {
+                        let _ = tx.send(SynthEvent::CircuitTripped {
+                            message: err.to_string(),
+                        });
+                        return;
+                    }
 
-                let _ = tx.send(SynthEvent::Started { seq: job.seq });
+                    let _ = tx.send(SynthEvent::Started { seq: job.seq });
 
-                let cwd_files = crate::profiler::list_cwd_files(&job.cwd, 25);
-                let user_turn = build_dynamic_user_turn(
-                    &job.cwd,
-                    job.git_branch.as_deref(),
-                    &cwd_files,
-                    &job.tool_docs,
-                    &job.history,
-                    &job.intent,
-                );
+                    let radar = crate::context::gather_context(&job.cwd, &job.intent).await;
+                    let user_turn = build_dynamic_user_turn_with_radar(
+                        &job.cwd,
+                        job.git_branch.as_deref(),
+                        &radar.files_entries,
+                        radar.project_summary.as_deref(),
+                        radar.sys_probes.as_deref(),
+                        &job.tool_docs,
+                        &job.history,
+                        &job.intent,
+                    );
 
-                match synth.predict(&user_turn, &cancel).await {
-                    Ok((prediction, sample)) => {
-                        match ledger.record_sample(
-                            sample,
-                            synth.model_name(),
-                            &job.intent,
-                            &prediction.cmd,
-                        ) {
-                            Ok(snapshot) => {
-                                if ledger.is_hackathon_mode()
-                                    && snapshot.would_exceed(ledger.hard_cap_usd())
-                                {
+                    match synth.predict(&user_turn, &cancel).await {
+                        Ok((prediction, sample)) => {
+                            match ledger.record_sample(
+                                sample,
+                                synth.model_name(),
+                                &job.intent,
+                                &prediction.cmd,
+                            ) {
+                                Ok(snapshot) => {
+                                    if ledger.is_hackathon_mode()
+                                        && snapshot.would_exceed(ledger.hard_cap_usd())
+                                    {
+                                        let _ = tx.send(SynthEvent::CircuitTripped {
+                                            message: format!(
+                                                "Budget cap reached (${:.5} / ${:.2})",
+                                                snapshot.effective_spend_usd(),
+                                                ledger.hard_cap_usd()
+                                            ),
+                                        });
+                                    }
+                                    if !cancel.is_cancelled() {
+                                        let _ = tx.send(SynthEvent::Ready {
+                                            seq: job.seq,
+                                            prediction,
+                                            sample,
+                                            budget: snapshot,
+                                        });
+                                    } else {
+                                        let _ = tx.send(SynthEvent::BudgetUpdated {
+                                            budget: snapshot,
+                                            sample,
+                                        });
+                                    }
+                                }
+                                Err(err) => {
                                     let _ = tx.send(SynthEvent::CircuitTripped {
-                                        message: format!(
-                                            "Budget cap reached (${:.5} / ${:.2})",
-                                            snapshot.effective_spend_usd(),
-                                            ledger.hard_cap_usd()
-                                        ),
+                                        message: err.to_string(),
                                     });
                                 }
-                                if !cancel.is_cancelled() {
-                                    let _ = tx.send(SynthEvent::Ready {
-                                        seq: job.seq,
-                                        prediction,
-                                        sample,
-                                        budget: snapshot,
-                                    });
-                                } else {
-                                    let _ = tx.send(SynthEvent::BudgetUpdated {
-                                        budget: snapshot,
-                                        sample,
-                                    });
-                                }
+                            }
+                        }
+                        Err(_) if cancel.is_cancelled() => match ledger.record_aborted_inflight()
+                        {
+                            Ok(snapshot) => {
+                                let _ = tx.send(SynthEvent::AbortedInFlight { budget: snapshot });
                             }
                             Err(err) => {
                                 let _ = tx.send(SynthEvent::CircuitTripped {
                                     message: err.to_string(),
                                 });
                             }
-                        }
-                    }
-                    Err(_) if cancel.is_cancelled() => match ledger.record_aborted_inflight() {
-                        Ok(snapshot) => {
-                            let _ = tx.send(SynthEvent::AbortedInFlight { budget: snapshot });
-                        }
+                        },
                         Err(err) => {
-                            let _ = tx.send(SynthEvent::CircuitTripped {
+                            let _ = tx.send(SynthEvent::Error {
+                                seq: job.seq,
                                 message: err.to_string(),
                             });
                         }
-                    },
-                    Err(err) => {
-                        let _ = tx.send(SynthEvent::Error {
-                            seq: job.seq,
-                            message: err.to_string(),
-                        });
                     }
+                })
+                .catch_unwind()
+                .await;
+
+                if res.is_err() {
+                    let _ = err_tx.send(SynthEvent::Error {
+                        seq: worker_seq,
+                        message: "internal synthesis worker error (recovered)".to_string(),
+                    });
                 }
             });
         }

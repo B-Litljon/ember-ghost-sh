@@ -116,7 +116,7 @@ RISK RUBRIC:
 
 RULES:
 1. Prefer modern tools when listed in INSTALLED_TOOLS (e.g., `ip` over `ifconfig`, `ss` over `netstat`, `rg` over `grep`), and use exact syntax from [TOOL_DOCS] whenever provided.
-2. Resolve pronouns ("that subnet", "those PIDs", "that file", "last error") directly from [HIST] and [FILES].
+2. Resolve pronouns and partial names using exact paths, units, and toolchains from [FILES], [PROJ], [SYS], and [HIST] (expand partial folder names to matching [FILES] entries; run Rust tasks via `cargo <subcmd>`; query [SYS] user_units via `systemctl --user <subcmd> <unit>`).
 3. Single-line Bash syntax only; never wrap in backticks or add trailing newlines.
 4. Keep "w" <= 8 words.
 
@@ -185,6 +185,39 @@ fn format_tool_docs_block(tool_docs: &[crate::tools::ToolDoc]) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn build_dynamic_user_turn_with_radar(
+    cwd: &Path,
+    git_branch: Option<&str>,
+    cwd_files: &[String],
+    proj_line: Option<&str>,
+    sys_block: Option<&str>,
+    tool_docs: &[crate::tools::ToolDoc],
+    history: &RollingHistory,
+    intent: &str,
+) -> String {
+    let mut out = format!(
+        "[CWD] {}\n[GIT] {}\n[FILES] {}",
+        cwd.display(),
+        git_branch.unwrap_or("none"),
+        format_cwd_files(cwd_files, 520),
+    );
+    if let Some(proj) = proj_line.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("\n[PROJ] ");
+        out.push_str(proj);
+    }
+    if let Some(sys) = sys_block.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("\n[SYS]\n");
+        out.push_str(sys);
+    }
+    out.push_str(&format_tool_docs_block(tool_docs));
+    out.push_str("\n[HIST]\n");
+    out.push_str(&history.format_compact());
+    out.push_str("\n[INTENT] ");
+    out.push_str(intent.trim());
+    out
+}
+
 pub fn build_dynamic_user_turn(
     cwd: &Path,
     git_branch: Option<&str>,
@@ -193,14 +226,15 @@ pub fn build_dynamic_user_turn(
     history: &RollingHistory,
     intent: &str,
 ) -> String {
-    format!(
-        "[CWD] {}\n[GIT] {}\n[FILES] {}{}\n[HIST]\n{}\n[INTENT] {}",
-        cwd.display(),
-        git_branch.unwrap_or("none"),
-        format_cwd_files(cwd_files, 400),
-        format_tool_docs_block(tool_docs),
-        history.format_compact(),
-        intent.trim()
+    build_dynamic_user_turn_with_radar(
+        cwd,
+        git_branch,
+        cwd_files,
+        None,
+        None,
+        tool_docs,
+        history,
+        intent,
     )
 }
 
@@ -307,7 +341,22 @@ mod tests {
             .lines()
             .find(|l| l.starts_with("[FILES] "))
             .expect("missing [FILES] line");
-        assert!(files_line.len() <= 420);
+        assert!(files_line.len() <= 540);
+        assert!(!turn.contains("[PROJ]"));
+        assert!(!turn.contains("[SYS]"));
+
+        let radar_turn = build_dynamic_user_turn_with_radar(
+            Path::new("/tmp/proj"),
+            Some("main"),
+            &["mystuf/{development/}".into()],
+            Some("rust(Cargo.toml -> cargo) | git:clean"),
+            Some("user_units: llama-server.service(running)"),
+            &[],
+            &hist,
+            "restart llama server",
+        );
+        assert!(radar_turn.contains("[PROJ] rust(Cargo.toml -> cargo) | git:clean"));
+        assert!(radar_turn.contains("[SYS]\nuser_units: llama-server.service(running)"));
 
         let empty_turn = build_dynamic_user_turn(
             Path::new("/tmp/proj"),

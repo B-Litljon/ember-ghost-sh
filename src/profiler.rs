@@ -232,6 +232,10 @@ impl EnvProfile {
             return None;
         }
 
+        if trimmed.starts_with("??") {
+            return None;
+        }
+
         if let Some(stripped) = trimmed
             .strip_prefix('#')
             .or_else(|| trimmed.strip_prefix('?'))
@@ -282,6 +286,10 @@ impl EnvProfile {
 
         let cue_count = tokens[1..].iter().filter(|t| is_nl_cue(t)).count();
 
+        if first == "cd" && tokens.len() >= 3 {
+            return Some(trimmed.to_string());
+        }
+
         if is_file_or_lookup_cmd(first) {
             return (tokens.len() >= 3 && cue_count >= 2).then(|| trimmed.to_string());
         }
@@ -318,6 +326,7 @@ impl EnvProfile {
 
 const MAX_CWD_SCAN_ENTRIES: usize = 200;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn list_cwd_files(cwd: &Path, max_entries: usize) -> Vec<String> {
     let Ok(entries) = fs::read_dir(cwd) else {
         return Vec::new();
@@ -492,6 +501,12 @@ mod tests {
             p.should_synthesize("? list containers"),
             Some("list containers".to_string())
         );
+        assert_eq!(p.should_synthesize("?? why is disk almost full"), None);
+        assert_eq!(
+            p.should_synthesize("cd to mystuf develop"),
+            Some("cd to mystuf develop".to_string())
+        );
+        assert_eq!(p.should_synthesize("cd src"), None);
     }
 
     #[test]

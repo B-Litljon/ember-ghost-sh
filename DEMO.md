@@ -29,13 +29,12 @@ A tight 5-scene walkthrough showing why `ember-ghost-sh` beats generic AI comman
    ```text
    show my ipv4 addresses briefly
    ```
-   - **Visual beat:** Ghost appears with `[SAFE]` badge (`ip -4 -br addr show`).
-   - Press `Right Arrow` twice to show token-by-token peeling, then `Tab` to accept the rest, then `Enter` to execute.
+   - **Visual beat:** Ghost appears with `[SAFE]` badge (`ip -4 -br addr show`). Press **`Alt+H`** to flash the plain-English breakdown of `-4` and `-br` right above the prompt, then `Right Arrow` twice to peel tokens, `Tab`, and `Enter` to execute.
 2. Immediately type:
    ```text
-   print only the IPv4 address of the UP interface from the last command
+   ?? which service or process is using port 8080
    ```
-   - **Visual beat:** Prompt cache hit % jumps in the bottom `--monitor` pane while `[HIST]` resolves the interface/subnet from turn 1 (`Tab` -> `Enter`).
+   - **Visual beat:** Prompt cache hit stays high while Scout safely runs read-only inspection, explains what it found in plain English, and queues the next command on your prompt for approval.
    - **Voiceover:** *"Normal commands run straight through bash; English triggers inline ghost completions with prompt-cached context across turns."*
 
 ---
@@ -91,6 +90,17 @@ A tight 5-scene walkthrough showing why `ember-ghost-sh` beats generic AI comman
    ember-ghost-sh --bench --bench-out bench-muse.md
    ember-ghost-sh --export-trace
    ```
+
+### Optional Bonus Beat (~15s) — Daily-Driver Transparent Bash Mode (`--wrap`)
+
+Show that the exact same Rust engine runs invisibly inside a normal `bash` prompt without any TUI box:
+
+```bash
+ember-ghost-sh --local --wrap
+```
+
+1. Run normal `bash` commands (`export DEMO_VAR=ok && echo "$DEMO_VAR"`).
+2. Press `Alt+E` to wake live background ghost watching, type `show open tcp ports`, press `Tab` -> `Enter`, then press `Alt+E` again to put it back to sleep.
 
 ---
 

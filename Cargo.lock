@@ -367,6 +367,7 @@ dependencies = [
  "anyhow",
  "crossterm",
  "futures",
+ "libc",
  "ratatui",
  "reqwest",
  "serde",

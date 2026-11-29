@@ -1,11 +1,14 @@
+mod assist;
 mod bench;
 mod budget;
+mod context;
 mod monitor;
 mod profiler;
 mod prompt;
 mod safety;
 mod synthesizer;
 mod tools;
+mod wrap;
 
 use std::collections::{HashMap, VecDeque};
 use std::env;
@@ -13,6 +16,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
@@ -36,11 +41,16 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::budget::{
-    BudgetLedger, CallSample, PersistedBudget, DEFAULT_HARD_CAP_USD, HACKATHON_BUDGET_USD,
+    read_budget_readonly, BudgetLedger, CallSample, PersistedBudget, DEFAULT_HARD_CAP_USD,
+    HACKATHON_BUDGET_USD,
 };
+use crate::context::{gather_context, invalidate_context_cache};
 use crate::monitor::format_u64_commas;
-use crate::profiler::{current_git_branch, list_cwd_files, EnvProfile};
-use crate::prompt::{build_dynamic_user_turn, build_static_prefix, GhostPrediction, RiskLevel, RollingHistory};
+use crate::profiler::{current_git_branch, EnvProfile};
+use crate::prompt::{
+    build_dynamic_user_turn_with_radar, build_static_prefix, GhostPrediction, RiskLevel,
+    RollingHistory,
+};
 use crate::safety::{assess_command_risk, is_env_assign, split_shell_segments};
 use crate::synthesizer::{
     spawn_debounce_worker, BackendConfig, CliOverrides, DebounceJob, OpenAiCompatSynthesizer,
@@ -60,8 +70,13 @@ struct ParsedCli {
     auto_fix: bool,
     bench: bool,
     bench_out: Option<PathBuf>,
+    wrap: bool,
+    watch: bool,
+    init_shell: Option<String>,
     learn_tools: Vec<String>,
     oneshot_intent: Option<String>,
+    explain_cmd: Option<String>,
+    scout_goal: Option<String>,
     overrides: CliOverrides,
 }
 
@@ -101,6 +116,14 @@ fn parse_cli_args(args: impl Iterator<Item = String>) -> Result<ParsedCli> {
             "--monitor" => parsed.monitor = true,
             "--auto-fix" => parsed.auto_fix = true,
             "--bench" => parsed.bench = true,
+            "--wrap" => parsed.wrap = true,
+            "--watch" => {
+                parsed.watch = true;
+                parsed.wrap = true;
+            }
+            "--init" => {
+                parsed.init_shell = Some(take_arg_value("--init", inline, &mut iter)?);
+            }
             "--bench-out" => {
                 parsed.bench_out = Some(PathBuf::from(take_arg_value(
                     "--bench-out",
@@ -133,6 +156,12 @@ fn parse_cli_args(args: impl Iterator<Item = String>) -> Result<ParsedCli> {
             "--synth" => {
                 parsed.oneshot_intent = Some(take_arg_value("--synth", inline, &mut iter)?);
             }
+            "--explain" => {
+                parsed.explain_cmd = Some(take_arg_value("--explain", inline, &mut iter)?);
+            }
+            "--scout" => {
+                parsed.scout_goal = Some(take_arg_value("--scout", inline, &mut iter)?);
+            }
             other => bail!("Unknown argument '{other}'. Run with --help for usage."),
         }
     }
@@ -153,8 +182,13 @@ fn print_help() {
            --api-url <url>         Override base or full /chat/completions endpoint URL\n\
            --api-key <key>         Override API key (prefer MODEL_API_KEY or ~/.config/ember-ghost-sh/meta_api_key)\n\
            --synth \"<intent>\"      Synthesize one command headlessly as JSON and exit\n\
+           --explain \"<cmd>\"       Explain a command in plain English as JSON and exit\n\
+           --scout \"<goal>\"        Run safe read-only Scout workflow headlessly as JSON and exit\n\
            --learn <tool>          Pre-pin local --help/-h/man docs for <tool> (repeatable)\n\
            --auto-fix              Automatically synthesize a fix when a command exits non-zero (also ^F / Alt+F)\n\
+           --wrap                  Run inside transparent real bash PTY wrapper (Alt+E toggles live ghost)\n\
+           --watch                 Start --wrap with live ghost watching enabled immediately\n\
+           --init <shell>          Print shell hotkey integration snippet (supported: bash)\n\
            --bench                 Run 12-task showcase benchmark suite and print Markdown report\n\
            --bench-out <path>      Save Markdown benchmark report to <path> when running --bench\n\
            --monitor               Open live full-screen token & budget usage monitor\n\
@@ -164,15 +198,15 @@ fn print_help() {
 }
 
 #[derive(Debug, Clone)]
-struct PendingConfirm {
-    cmd: String,
-    reason: String,
+pub(crate) struct PendingConfirm {
+    pub cmd: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone)]
-struct FailedCommand {
-    cmd: String,
-    exit_code: i32,
+pub(crate) struct FailedCommand {
+    pub cmd: String,
+    pub exit_code: i32,
 }
 
 struct App {
@@ -196,6 +230,8 @@ struct App {
     allow_empty_input_ghost: bool,
     status_note: Option<(String, bool)>,
     running_cmd: Option<String>,
+    explaining: bool,
+    scouting: bool,
     last_intent: Option<String>,
     history: RollingHistory,
     cmd_history: Vec<String>,
@@ -209,6 +245,8 @@ struct App {
     last_sample: Option<CallSample>,
     model_name: String,
     job_tx: Option<watch::Sender<Option<DebounceJob>>>,
+    synthesizer: Option<OpenAiCompatSynthesizer>,
+    ledger: Option<BudgetLedger>,
 }
 
 impl App {
@@ -437,7 +475,7 @@ impl App {
     }
 }
 
-fn is_actionable_failure(cmd: &str, exit_code: i32, interrupted: bool, stderr: &str) -> bool {
+pub(crate) fn is_actionable_failure(cmd: &str, exit_code: i32, interrupted: bool, stderr: &str) -> bool {
     if exit_code == 0 || interrupted || matches!(exit_code, 130 | 137) {
         return false;
     }
@@ -460,7 +498,7 @@ fn is_actionable_failure(cmd: &str, exit_code: i32, interrupted: bool, stderr: &
     true
 }
 
-fn build_autofix_intent(failed: &FailedCommand) -> String {
+pub(crate) fn build_autofix_intent(failed: &FailedCommand) -> String {
     let flat = failed.cmd.split_whitespace().collect::<Vec<_>>().join(" ");
     let cmd_short = truncate_chars_ellipsis(&flat, 120);
     format!(
@@ -469,11 +507,88 @@ fn build_autofix_intent(failed: &FailedCommand) -> String {
     )
 }
 
+pub(crate) static RAW_TTY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+fn panic_log_state_path() -> Option<PathBuf> {
+    let base = env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("state"))
+        })?;
+    Some(base.join("ember-ghost-sh").join("panic.log"))
+}
+
+fn append_worker_panic_log(info: &std::panic::PanicHookInfo<'_>) {
+    let Some(path) = panic_log_state_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let loc = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "unknown".to_string());
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(path) {
+        let _ = writeln!(f, "[{secs}] worker panic at {loc}");
+    }
+}
+
+fn install_raw_tty_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !RAW_TTY_ACTIVE.load(Ordering::Relaxed) {
+                prev(info);
+                return;
+            }
+            if std::thread::current()
+                .name()
+                .is_some_and(|n| n.starts_with("tokio-rt-worker"))
+            {
+                append_worker_panic_log(info);
+                return;
+            }
+            let _ = disable_raw_mode();
+            let _ = io::stderr().write_all(b"\x1b[?7h\x1b[0m\r\n");
+            let _ = io::stderr().flush();
+            RAW_TTY_ACTIVE.store(false, Ordering::Relaxed);
+            prev(info);
+        }));
+    });
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    install_raw_tty_panic_hook();
     let cli = parse_cli_args(env::args().skip(1))?;
     if cli.help {
         print_help();
+        return Ok(());
+    }
+
+    if let Some(shell) = cli.init_shell.as_deref() {
+        if cli.overrides.api_key.is_some() {
+            bail!(
+                "Do not pass --api-key with --init; store keys in ~/.config/ember-ghost-sh/meta_api_key or environment variables"
+            );
+        }
+        wrap::print_init_script(shell, &cli.overrides, cli.auto_fix, &cli.learn_tools)?;
         return Ok(());
     }
 
@@ -532,13 +647,15 @@ async fn main() -> Result<()> {
 
         let cwd = env::current_dir()?;
         let git_branch = current_git_branch(&cwd);
-        let cwd_files = list_cwd_files(&cwd, 25);
+        let radar = gather_context(&cwd, &intent).await;
         let pinned_slice: Vec<ToolDoc> = initial_docs.iter().cloned().collect();
         let history = RollingHistory::default();
-        let user_turn = build_dynamic_user_turn(
+        let user_turn = build_dynamic_user_turn_with_radar(
             &cwd,
             git_branch.as_deref(),
-            &cwd_files,
+            &radar.files_entries,
+            radar.project_summary.as_deref(),
+            radar.sys_probes.as_deref(),
             &pinned_slice,
             &history,
             &intent,
@@ -571,12 +688,97 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Some(cmd_to_explain) = cli.explain_cmd {
+        let endpoint = cfg.endpoint.clone();
+        let synthesizer = OpenAiCompatSynthesizer::new(cfg, static_prefix)?;
+        let (ledger, _) =
+            BudgetLedger::open_for_mode(synthesizer.provider_kind().is_hackathon_muse())?;
+        let cancel = CancellationToken::new();
+        let (card, sample) =
+            assist::explain_command(&synthesizer, &ledger, &cmd_to_explain, &cancel).await?;
+        let out = json!({
+            "provider": synthesizer.provider_kind().as_badge_str(),
+            "model": synthesizer.model_name(),
+            "endpoint": endpoint,
+            "cmd": card.cmd,
+            "risk": card.risk,
+            "summary": card.summary,
+            "parts": card.parts,
+            "tip": card.tip,
+            "latency_ms": sample.latency_ms,
+            "prompt_tokens": sample.prompt_tokens,
+            "cached_tokens": sample.cached_tokens,
+            "completion_tokens": sample.completion_tokens,
+            "reasoning_tokens": sample.reasoning_tokens,
+            "cost_usd": sample.cost_usd,
+            "ledger_path": ledger.path().display().to_string(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    if let Some(goal) = cli.scout_goal {
+        let endpoint = cfg.endpoint.clone();
+        let synthesizer = OpenAiCompatSynthesizer::new(cfg, static_prefix)?;
+        let (ledger, _) =
+            BudgetLedger::open_for_mode(synthesizer.provider_kind().is_hackathon_muse())?;
+        let cwd = env::current_dir()?;
+        let git_branch = current_git_branch(&cwd);
+        let pinned_slice: Vec<ToolDoc> = initial_docs.iter().cloned().collect();
+        let mut history = RollingHistory::default();
+        let cancel = CancellationToken::new();
+        let outcome = assist::run_scout(
+            &synthesizer,
+            &ledger,
+            &cwd,
+            git_branch.as_deref(),
+            &pinned_slice,
+            &mut history,
+            &goal,
+            &cancel,
+            None,
+        )
+        .await?;
+        let out = json!({
+            "provider": synthesizer.provider_kind().as_badge_str(),
+            "model": synthesizer.model_name(),
+            "endpoint": endpoint,
+            "goal": outcome.goal,
+            "finding": outcome.finding,
+            "steps_run": outcome.steps_run,
+            "probes_ran": outcome.probes_ran,
+            "stopped_for_approval": outcome.stopped_for_approval,
+            "suggestion": outcome.suggestion,
+            "total_latency_ms": outcome.total_latency_ms,
+            "total_prompt_tokens": outcome.total_prompt_tokens,
+            "total_cached_tokens": outcome.total_cached_tokens,
+            "total_completion_tokens": outcome.total_completion_tokens,
+            "total_cost_usd": outcome.total_cost_usd,
+            "ledger_path": ledger.path().display().to_string(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
     if cli.bench {
         let synthesizer = OpenAiCompatSynthesizer::new(cfg, static_prefix)?;
         let (ledger, _) =
             BudgetLedger::open_for_mode(synthesizer.provider_kind().is_hackathon_muse())?;
         bench::run_bench(&synthesizer, &ledger, cli.bench_out.as_deref()).await?;
         return Ok(());
+    }
+
+    if cli.wrap {
+        return wrap::run_wrap(
+            cfg,
+            profile,
+            static_prefix,
+            initial_docs,
+            initial_cache,
+            cli.watch,
+            cli.auto_fix,
+        )
+        .await;
     }
 
     let provider = cfg.provider;
@@ -586,7 +788,7 @@ async fn main() -> Result<()> {
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<SynthEvent>();
 
-    let (budget, circuit_lock_reason, job_tx) =
+    let (budget, circuit_lock_reason, job_tx, app_synth, app_ledger) =
         match BudgetLedger::open_for_mode(provider.is_hackathon_muse()) {
             Ok((ledger, initial)) => {
                 let mut lock_reason = None;
@@ -598,12 +800,20 @@ async fn main() -> Result<()> {
                     ));
                 }
                 let (tx, rx) = watch::channel::<Option<DebounceJob>>(None);
-                spawn_debounce_worker(synthesizer, ledger, rx, event_tx);
-                (initial, lock_reason, Some(tx))
+                spawn_debounce_worker(synthesizer.clone(), ledger.clone(), rx, event_tx);
+                (
+                    initial,
+                    lock_reason,
+                    Some(tx),
+                    Some(synthesizer),
+                    Some(ledger),
+                )
             }
             Err(err) => (
                 PersistedBudget::fresh(DEFAULT_HARD_CAP_USD),
                 Some(err.to_string()),
+                None,
+                None,
                 None,
             ),
         };
@@ -637,6 +847,8 @@ async fn main() -> Result<()> {
         allow_empty_input_ghost: false,
         status_note: None,
         running_cmd: None,
+        explaining: false,
+        scouting: false,
         last_intent: None,
         history: RollingHistory::default(),
         cmd_history,
@@ -650,14 +862,18 @@ async fn main() -> Result<()> {
         last_sample: None,
         model_name,
         job_tx,
+        synthesizer: app_synth,
+        ledger: app_ledger,
     };
 
     let mut terminal = ratatui::try_init_with_options(TerminalOptions {
         viewport: Viewport::Inline(COCKPIT_ROWS),
     })?;
+    RAW_TTY_ACTIVE.store(true, Ordering::Relaxed);
 
     let run_res = event_loop(&mut terminal, &mut app, &mut event_rx).await;
     let _ = ratatui::try_restore();
+    RAW_TTY_ACTIVE.store(false, Ordering::Relaxed);
     run_res
 }
 
@@ -666,6 +882,8 @@ enum KeyAction {
     Quit,
     ClearScreen,
     LearnTool,
+    ExplainCommand,
+    RunScout(String),
     RunCommand(String),
 }
 
@@ -804,6 +1022,12 @@ async fn event_loop(
                                     }
                                 }
                             }
+                            KeyAction::ExplainCommand => {
+                                handle_explain_action(terminal, app, &mut reader).await?;
+                            }
+                            KeyAction::RunScout(goal) => {
+                                handle_scout_action(terminal, app, &mut reader, &goal).await?;
+                            }
                             KeyAction::RunCommand(cmd_line) => {
                                 if needs_interactive_tty(&cmd_line) {
                                     execute_interactive(terminal, app, &mut reader, &cmd_line)
@@ -885,6 +1109,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
         }
         KeyCode::Char('t') if ctrl => return KeyAction::LearnTool,
         KeyCode::Char('l') if alt => return KeyAction::LearnTool,
+        KeyCode::Char('h') | KeyCode::Char('H') if alt => return KeyAction::ExplainCommand,
         KeyCode::Char('l') if ctrl => return KeyAction::ClearScreen,
         KeyCode::Char('x') if alt => {
             app.pinned_tools.clear();
@@ -1026,6 +1251,27 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
                 return KeyAction::ClearScreen;
             }
 
+            if let Some(rest) = line.strip_prefix("??") {
+                let goal = rest.trim().to_string();
+                if goal.len() < 3 {
+                    app.status_note = Some((
+                        "Usage: ?? <describe what you want to find or do>".to_string(),
+                        false,
+                    ));
+                    return KeyAction::Continue;
+                }
+                app.cancel_inflight();
+                app.ghost = None;
+                app.peeling_tokens = false;
+                app.status_note = None;
+                app.input.clear();
+                app.cursor = 0;
+                app.history_idx = None;
+                app.history_draft = None;
+                app.push_cmd_history(line);
+                return KeyAction::RunScout(goal);
+            }
+
             if line.starts_with('#') || line.starts_with('?') {
                 if !app.accept_full_ghost() {
                     app.on_input_mutated(true);
@@ -1078,7 +1324,8 @@ enum StreamMsg {
     Stderr(String),
 }
 
-struct BoundedStreamCapture {
+#[derive(Debug, Clone)]
+pub(crate) struct BoundedStreamCapture {
     head: Vec<String>,
     tail: VecDeque<String>,
     total_lines: usize,
@@ -1088,7 +1335,7 @@ impl BoundedStreamCapture {
     const HEAD_CAP: usize = 16;
     const TAIL_CAP: usize = 16;
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             head: Vec::new(),
             tail: VecDeque::new(),
@@ -1096,7 +1343,7 @@ impl BoundedStreamCapture {
         }
     }
 
-    fn push_line(&mut self, line: &str) {
+    pub(crate) fn push_line(&mut self, line: &str) {
         self.total_lines += 1;
         if self.head.len() < Self::HEAD_CAP {
             self.head.push(line.to_string());
@@ -1108,7 +1355,7 @@ impl BoundedStreamCapture {
         }
     }
 
-    fn into_string(self) -> String {
+    pub(crate) fn into_string(self) -> String {
         if self.total_lines <= Self::HEAD_CAP + Self::TAIL_CAP {
             let mut all = self.head;
             all.extend(self.tail);
@@ -1132,6 +1379,7 @@ fn make_pwd_file_path() -> PathBuf {
 }
 
 fn read_and_update_pwd(app: &mut App, pwd_file: &Path) {
+    invalidate_context_cache();
     if let Ok(raw) = fs::read_to_string(pwd_file) {
         let dir = raw.trim();
         if !dir.is_empty() {
@@ -1172,7 +1420,7 @@ fn send_pgroup_signal(pid: Option<u32>, sig: &str) {
     }
 }
 
-fn sanitize_stream_line(raw: &[u8]) -> String {
+pub(crate) fn sanitize_stream_line(raw: &[u8]) -> String {
     let lossy = String::from_utf8_lossy(raw);
     let trimmed = lossy.trim_end_matches(['\r', '\n']);
     let segment = if trimmed.contains('\r') {
@@ -1265,6 +1513,7 @@ async fn execute_interactive(
     let _ = crossterm::event::poll(Duration::ZERO);
     terminal.clear()?;
     disable_raw_mode()?;
+    RAW_TTY_ACTIVE.store(false, Ordering::Relaxed);
     execute!(io::stdout(), Show)?;
 
     println!("\r❯ {cmd_line}  [interactive]");
@@ -1329,6 +1578,7 @@ async fn execute_interactive(
     }
 
     enable_raw_mode()?;
+    RAW_TTY_ACTIVE.store(true, Ordering::Relaxed);
     *terminal = Terminal::with_options(
         CrosstermBackend::new(io::stdout()),
         TerminalOptions {
@@ -1612,6 +1862,226 @@ async fn execute_streaming(
     Ok(())
 }
 
+async fn handle_explain_action(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    reader: &mut Option<EventStream>,
+) -> Result<()> {
+    let target = if let Some(g) = &app.ghost {
+        g.cmd.clone()
+    } else if !app.input.trim().is_empty()
+        && !app.input.trim_start().starts_with('#')
+        && !app.input.trim_start().starts_with('?')
+    {
+        app.input.trim().to_string()
+    } else if let Some(prev) = app.cmd_history.last() {
+        prev.clone()
+    } else {
+        app.status_note = Some((
+            "Type or generate a command first, then press Alt+H".to_string(),
+            false,
+        ));
+        return Ok(());
+    };
+
+    if !app.can_dispatch_ai() {
+        app.status_note = Some((
+            "Teach Me unavailable in offline/locked mode".to_string(),
+            true,
+        ));
+        return Ok(());
+    }
+    let (Some(synth), Some(ledger)) = (app.synthesizer.clone(), app.ledger.clone()) else {
+        app.status_note = Some(("Synthesizer unavailable".to_string(), true));
+        return Ok(());
+    };
+
+    app.explaining = true;
+    app.status_note = None;
+    terminal.draw(|frame| render_cockpit(frame, app))?;
+
+    let cancel = CancellationToken::new();
+    let explain_fut = assist::explain_command(&synth, &ledger, &target, &cancel);
+    tokio::pin!(explain_fut);
+
+    let outcome = loop {
+        tokio::select! {
+            res = &mut explain_fut => break res,
+            Some(Ok(ev)) = next_terminal_event(reader) => {
+                if let Event::Key(key) = ev {
+                    if key.kind == KeyEventKind::Press
+                        && ((key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+                            || key.code == KeyCode::Esc)
+                    {
+                        cancel.cancel();
+                    }
+                }
+            }
+        }
+    };
+
+    app.explaining = false;
+    match outcome {
+        Ok((card, sample)) => {
+            app.last_sample = Some(sample);
+            if let Ok(snap) = read_budget_readonly(ledger.path(), ledger.hard_cap_usd()) {
+                app.budget = snap;
+                if ledger.is_hackathon_mode() && app.budget.would_exceed(ledger.hard_cap_usd()) {
+                    app.circuit_lock_reason = Some(format!(
+                        "Budget cap reached (${:.5} / ${:.2})",
+                        app.budget.effective_spend_usd(),
+                        ledger.hard_cap_usd()
+                    ));
+                }
+            }
+            let term_w = terminal.size().map(|s| s.width as usize).unwrap_or(80).max(30);
+            let lines = assist::explain_to_tui_lines(&card, term_w);
+            if !lines.is_empty() {
+                terminal.insert_before(lines.len() as u16, |buf| {
+                    Paragraph::new(lines).render(buf.area, buf);
+                })?;
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if msg == "cancelled" {
+                app.status_note = Some(("Cancelled Teach Me".to_string(), false));
+            } else {
+                app.status_note = Some((msg, true));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_scout_action(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    reader: &mut Option<EventStream>,
+    goal: &str,
+) -> Result<()> {
+    if !app.can_dispatch_ai() {
+        app.status_note = Some(("Scout unavailable in offline/locked mode".to_string(), true));
+        return Ok(());
+    }
+    let (Some(synth), Some(ledger)) = (app.synthesizer.clone(), app.ledger.clone()) else {
+        app.status_note = Some(("Synthesizer unavailable".to_string(), true));
+        return Ok(());
+    };
+
+    let term_w = terminal.size().map(|s| s.width as usize).unwrap_or(80).max(30);
+    let header_line = Line::from(vec![
+        Span::styled(
+            "❯ ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("?? {goal}"),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    terminal.insert_before(1, |buf| {
+        Paragraph::new(header_line).render(buf.area, buf);
+    })?;
+
+    app.scouting = true;
+    app.status_note = Some(("Running read-only Scout probes...".to_string(), false));
+    terminal.draw(|frame| render_cockpit(frame, app))?;
+
+    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<assist::ScoutProgress>();
+    let cancel = CancellationToken::new();
+    let pinned = app.pinned_tools_vec();
+    let mut scout_history = app.history.clone();
+    let outcome = {
+        let scout_fut = assist::run_scout(
+            &synth,
+            &ledger,
+            &app.cwd,
+            app.git_branch.as_deref(),
+            &pinned,
+            &mut scout_history,
+            goal,
+            &cancel,
+            Some(prog_tx),
+        );
+        tokio::pin!(scout_fut);
+
+        loop {
+            tokio::select! {
+                res = &mut scout_fut => break res,
+                Some(prog) = prog_rx.recv() => {
+                    match prog {
+                        assist::ScoutProgress::ProbeStarted { step, max_steps, cmd } => {
+                            let line = Line::from(vec![
+                                Span::styled(
+                                    format!("  \u{21b3} [{step}/{max_steps}] $ "),
+                                    Style::default().fg(Color::Yellow),
+                                ),
+                                Span::styled(cmd, Style::default().fg(Color::DarkGray)),
+                            ]);
+                            terminal.insert_before(1, |buf| {
+                                Paragraph::new(line).render(buf.area, buf);
+                            })?;
+                        }
+                    }
+                }
+                Some(Ok(ev)) = next_terminal_event(reader) => {
+                    if let Event::Key(key) = ev {
+                        if key.kind == KeyEventKind::Press
+                            && ((key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+                                || key.code == KeyCode::Esc)
+                        {
+                            cancel.cancel();
+                        }
+                    }
+                }
+            }
+        }
+    };
+    app.history = scout_history;
+
+    app.scouting = false;
+    app.status_note = None;
+    if let Ok(snap) = read_budget_readonly(ledger.path(), ledger.hard_cap_usd()) {
+        app.budget = snap;
+        if ledger.is_hackathon_mode() && app.budget.would_exceed(ledger.hard_cap_usd()) {
+            app.circuit_lock_reason = Some(format!(
+                "Budget cap reached (${:.5} / ${:.2})",
+                app.budget.effective_spend_usd(),
+                ledger.hard_cap_usd()
+            ));
+        }
+    }
+
+    match outcome {
+        Ok(res) => {
+            let lines = assist::scout_finding_to_tui_lines(&res, term_w);
+            if !lines.is_empty() {
+                terminal.insert_before(lines.len() as u16, |buf| {
+                    Paragraph::new(lines).render(buf.area, buf);
+                })?;
+            }
+            if let Some(pred) = res.suggestion {
+                app.cancel_inflight();
+                app.ghost = Some(pred);
+                app.suppress_auto_synth = false;
+                app.allow_empty_input_ghost = true;
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if msg == "cancelled" {
+                app.status_note = Some(("Cancelled Scout".to_string(), false));
+            } else {
+                app.status_note = Some((msg, true));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn render_cockpit(frame: &mut Frame, app: &App) {
     let [header_area, input_area, ghost_area, ctx_area, tokens_area, telem_area] =
         Layout::vertical([
@@ -1628,6 +2098,16 @@ fn render_cockpit(frame: &mut Frame, app: &App) {
         Span::styled(
             " ● RUNNING (^C to stop) ",
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )
+    } else if app.scouting {
+        Span::styled(
+            " ● SCOUTING (^C to cancel) ",
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )
+    } else if app.explaining {
+        Span::styled(
+            " ● EXPLAINING (^C to cancel) ",
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         )
     } else if app.pending_confirm.is_some() {
         Span::styled(
@@ -1758,10 +2238,10 @@ fn render_cockpit(frame: &mut Frame, app: &App) {
             ghost_area,
         );
     } else {
-        let tip = if ghost_area.width >= 88 {
-            "  Tip: English or `# ` • Tab: accept/path • →: token • ^T: learn tool • ^G: AI • ^D: quit"
+        let tip = if ghost_area.width >= 96 {
+            "  Tip: English / `??` scout • Tab: accept • Alt+H: explain • ^T: tool • ^G: AI • ^D: quit"
         } else {
-            "  Tip: English/`# ` • Tab: accept • →: tok • ^T: tool • ^G: AI • ^D: quit"
+            "  Tip: English/`??` • Tab: accept • Alt+H: explain • ^T: doc • ^G: AI • ^D: quit"
         };
         frame.render_widget(
             Paragraph::new(Line::styled(tip, Style::default().fg(Color::DarkGray))),
@@ -1981,7 +2461,7 @@ fn render_cockpit(frame: &mut Frame, app: &App) {
     frame.render_widget(Paragraph::new(Line::from(telem_spans)), telem_area);
 }
 
-fn truncate_chars_ellipsis(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars_ellipsis(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
     if count <= max_chars {
         s.to_string()
@@ -2334,14 +2814,14 @@ fn shorten_cwd(cwd: &Path) -> String {
     cwd.display().to_string()
 }
 
-fn byte_idx(s: &str, char_idx: usize) -> usize {
+pub(crate) fn byte_idx(s: &str, char_idx: usize) -> usize {
     s.char_indices()
         .nth(char_idx)
         .map(|(i, _)| i)
         .unwrap_or(s.len())
 }
 
-fn delete_prev_word(s: &mut String, cursor: &mut usize) {
+pub(crate) fn delete_prev_word(s: &mut String, cursor: &mut usize) {
     if *cursor == 0 {
         return;
     }
@@ -2458,6 +2938,10 @@ mod tests {
             }),
             model_name: "muse-ember-1.0".into(),
             job_tx: None,
+            explaining: false,
+            scouting: false,
+            synthesizer: None,
+            ledger: None,
         };
 
         let backend = TestBackend::new(80, COCKPIT_ROWS);
@@ -2532,6 +3016,8 @@ mod tests {
             tool_doc_cache: HashMap::new(),
             status_note: None,
             running_cmd: None,
+            explaining: false,
+            scouting: false,
             last_intent: None,
             history: RollingHistory::default(),
             cmd_history: Vec::new(),
@@ -2543,6 +3029,8 @@ mod tests {
             last_sample: None,
             model_name: "muse-ember-1.0".into(),
             job_tx: None,
+            synthesizer: None,
+            ledger: None,
         };
 
         let backend = TestBackend::new(80, COCKPIT_ROWS);
@@ -2679,6 +3167,8 @@ mod tests {
             tool_doc_cache: HashMap::new(),
             status_note: None,
             running_cmd: None,
+            explaining: false,
+            scouting: false,
             last_intent: None,
             history: RollingHistory::default(),
             cmd_history: Vec::new(),
@@ -2690,6 +3180,8 @@ mod tests {
             last_sample: None,
             model_name: "lfm3-vl-2b".into(),
             job_tx: None,
+            synthesizer: None,
+            ledger: None,
         }
     }
 
@@ -2886,5 +3378,51 @@ mod tests {
             KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
         );
         assert!(app.pinned_tools.is_empty());
+    }
+
+    #[test]
+    fn parses_wrap_watch_and_init_flags() {
+        let wrap_only = parse_cli_args(["--local", "--wrap"].into_iter().map(str::to_string))
+            .unwrap();
+        assert!(wrap_only.wrap);
+        assert!(!wrap_only.watch);
+        assert_eq!(wrap_only.init_shell, None);
+        assert_eq!(wrap_only.overrides.provider.as_deref(), Some("local"));
+
+        let watch_implied_wrap =
+            parse_cli_args(["--watch"].into_iter().map(str::to_string)).unwrap();
+        assert!(watch_implied_wrap.wrap);
+        assert!(watch_implied_wrap.watch);
+
+        let init_bash = parse_cli_args(
+            ["--local", "--init", "bash", "--learn=agent-kb", "--auto-fix"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(init_bash.init_shell.as_deref(), Some("bash"));
+        assert!(init_bash.auto_fix);
+        assert_eq!(init_bash.learn_tools, vec!["agent-kb".to_string()]);
+
+        let assist_cli = parse_cli_args(
+            ["--local", "--explain", "ss -tulnp", "--scout=check disk space"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(assist_cli.explain_cmd.as_deref(), Some("ss -tulnp"));
+        assert_eq!(assist_cli.scout_goal.as_deref(), Some("check disk space"));
+
+        let mut app = make_test_app();
+        app.input = "?? why is my disk full".to_string();
+        app.cursor = app.input.chars().count();
+        match handle_key(&mut app, KeyEvent::from(KeyCode::Enter)) {
+            KeyAction::RunScout(g) => assert_eq!(g, "why is my disk full"),
+            _ => panic!("Expected RunScout for `??` prompt"),
+        }
+        assert!(matches!(
+            handle_key(&mut app, KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT)),
+            KeyAction::ExplainCommand
+        ));
     }
 }

@@ -304,6 +304,23 @@ fn skip_sudo_flags(args: &[String]) -> usize {
     j
 }
 
+fn skip_git_global_flags(args: &[String]) -> usize {
+    let mut j = 0usize;
+    while j < args.len() {
+        if matches!(
+            args[j].as_str(),
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            j += 2;
+        } else if args[j].starts_with('-') {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    j
+}
+
 fn inspect_command_words(
     words: &[String],
     piped_in: bool,
@@ -473,19 +490,7 @@ fn inspect_command_words(
             }
         }
         "git" => {
-            let mut j = 0usize;
-            while j < args.len() {
-                if matches!(
-                    args[j].as_str(),
-                    "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
-                ) {
-                    j += 2;
-                } else if args[j].starts_with('-') {
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
+            let j = skip_git_global_flags(args);
             if let Some(sub) = args.get(j).map(String::as_str) {
                 let sub_args = &args[j + 1..];
                 match sub {
@@ -808,6 +813,353 @@ fn inspect_unquoted_sensitive_stdin(
             }
             _ => cur_word.push(ch),
         }
+    }
+}
+
+pub fn validate_readonly_scout_probe(cmd: &str) -> Result<(), &'static str> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 {
+        return Err("probe empty or exceeds 240 chars");
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err("multiline probes not allowed");
+    }
+
+    check_probe_shell_syntax(trimmed)?;
+
+    if assess_command_risk(trimmed, RiskLevel::Safe).0 != RiskLevel::Safe {
+        return Err("flagged non-safe by local risk guard");
+    }
+
+    let segments = split_shell_segments_with_pipe(trimmed);
+    if segments.is_empty() || segments.len() > 4 {
+        return Err("probe must have 1 to 4 pipeline stages");
+    }
+
+    for seg in segments {
+        if seg.words.is_empty() {
+            return Err("empty pipeline segment");
+        }
+        for tok in &seg.words {
+            if references_sensitive_path(tok) {
+                return Err("sensitive path referenced");
+            }
+        }
+        let first = &seg.words[0];
+        if is_env_assign(first) || first.contains('/') {
+            return Err("env assignments and path-qualified binaries disallowed");
+        }
+        validate_readonly_segment(first, &seg.words[1..])?;
+    }
+
+    Ok(())
+}
+
+fn check_probe_shell_syntax(cmd: &str) -> Result<(), &'static str> {
+    let bytes = cmd.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            match b {
+                b'\\' => escaped = true,
+                b'"' => in_double = false,
+                b'`' => return Err("backtick command substitution disallowed"),
+                b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => {
+                    return Err("$() command substitution disallowed");
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\\' => {
+                escaped = true;
+                i += 1;
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'`' => return Err("backtick command substitution disallowed"),
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => {
+                return Err("$() command substitution disallowed");
+            }
+            b';' | b'&' | b'<' => return Err("chaining/background/input redirect disallowed"),
+            b'|' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    return Err("OR chaining disallowed");
+                }
+                i += 1;
+            }
+            b'>' => {
+                // Only allow benign `2>/dev/null` stderr suppression.
+                let prev_ok = if i == 1 {
+                    bytes[0] == b'2'
+                } else {
+                    i >= 2
+                        && bytes[i - 1] == b'2'
+                        && (bytes[i - 2].is_ascii_whitespace() || bytes[i - 2] == b'|')
+                };
+                if !prev_ok {
+                    return Err("output redirect disallowed");
+                }
+                let mut k = i + 1;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                let rest = &cmd[k..];
+                if !rest.starts_with("/dev/null") {
+                    return Err("output redirect only allowed for 2>/dev/null");
+                }
+                let after = k + "/dev/null".len();
+                if after < bytes.len()
+                    && !bytes[after].is_ascii_whitespace()
+                    && bytes[after] != b'|'
+                {
+                    return Err("invalid 2>/dev/null suffix");
+                }
+                i = after;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if in_single || in_double || escaped {
+        return Err("unterminated quote or escape");
+    }
+    Ok(())
+}
+
+fn validate_readonly_segment(bin: &str, args: &[String]) -> Result<(), &'static str> {
+    if bin == "2" && args.first().map(String::as_str) == Some("/dev/null") {
+        // Not normally emitted as standalone segment, guard cleanly.
+        return Err("redirect cannot stand alone");
+    }
+
+    match bin {
+        "ls" | "stat" | "file" | "du" | "df" | "lsblk" | "findmnt" | "free" | "uname"
+        | "uptime" | "lscpu" | "lspci" | "lsusb" | "nvidia-smi" | "pwd" | "whoami" | "id"
+        | "date" | "ps" | "pgrep" | "lsof" | "ss" | "rg" | "grep" | "head" | "wc" | "uniq"
+        | "cut" | "tr" | "jq" | "cat" => Ok(()),
+        "tail" => {
+            if args.iter().any(|a| {
+                a == "--follow"
+                    || a.starts_with("--follow=")
+                    || a == "--retry"
+                    || has_short_flag(std::slice::from_ref(a), 'f')
+                    || has_short_flag(std::slice::from_ref(a), 'F')
+            }) {
+                Err("tail -f/--retry disallowed in scout probe")
+            } else {
+                Ok(())
+            }
+        }
+        "sort" => {
+            if args.iter().any(|a| {
+                a == "--output"
+                    || a.starts_with("--output=")
+                    || has_short_flag(std::slice::from_ref(a), 'o')
+            }) {
+                Err("sort -o/--output disallowed in scout probe")
+            } else {
+                Ok(())
+            }
+        }
+        "sed" => {
+            if args.iter().any(|a| {
+                a == "--in-place"
+                    || a.starts_with("--in-place=")
+                    || has_short_flag(std::slice::from_ref(a), 'i')
+                    || a.contains("w /")
+                    || a.contains("w ./")
+            }) {
+                Err("sed in-place/write disallowed in scout probe")
+            } else {
+                Ok(())
+            }
+        }
+        "awk" => {
+            if args
+                .iter()
+                .any(|a| a.to_ascii_lowercase().contains("system("))
+            {
+                Err("awk system() disallowed in scout probe")
+            } else {
+                Ok(())
+            }
+        }
+        "find" => {
+            if args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf" | "-fls"
+                )
+            }) {
+                Err("find -delete/-exec/output actions disallowed")
+            } else {
+                Ok(())
+            }
+        }
+        "ip" => {
+            let sub = args
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .map(String::as_str)
+                .unwrap_or("");
+            let sub_ok = matches!(sub, "addr" | "a" | "route" | "r" | "link" | "neigh");
+            let mutating = args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "set" | "add" | "del" | "delete" | "change" | "replace" | "flush"
+                )
+            });
+            if sub_ok && !mutating {
+                Ok(())
+            } else {
+                Err("only read-only `ip` inspection allowed")
+            }
+        }
+        "nmcli" => {
+            let mutating = args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "connect"
+                        | "disconnect"
+                        | "up"
+                        | "down"
+                        | "modify"
+                        | "edit"
+                        | "add"
+                        | "delete"
+                        | "reload"
+                        | "radio"
+                )
+            });
+            if mutating {
+                Err("only read-only `nmcli` queries allowed")
+            } else {
+                Ok(())
+            }
+        }
+        "systemctl" => {
+            let sub = args
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .map(String::as_str)
+                .unwrap_or("");
+            if matches!(
+                sub,
+                "status"
+                    | "is-active"
+                    | "is-enabled"
+                    | "is-failed"
+                    | "list-units"
+                    | "list-unit-files"
+                    | "list-timers"
+                    | "cat"
+                    | "show"
+            ) {
+                Ok(())
+            } else {
+                Err("only read-only `systemctl` inspection allowed")
+            }
+        }
+        "journalctl" => {
+            if args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--follow" | "--vacuum-size" | "--vacuum-time" | "--rotate" | "--flush"
+                ) || a.starts_with("--vacuum")
+                    || has_short_flag(std::slice::from_ref(a), 'f')
+            }) {
+                Err("journalctl follow/vacuum/rotate disallowed")
+            } else {
+                Ok(())
+            }
+        }
+        "git" => {
+            let j = skip_git_global_flags(args);
+            let sub = args.get(j).map(String::as_str).unwrap_or("");
+            let sub_args = if j < args.len() { &args[j + 1..] } else { &[] };
+            match sub {
+                "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" => Ok(()),
+                "branch" => {
+                    let mutating = sub_args.iter().any(|a| {
+                        has_short_flag(std::slice::from_ref(a), 'd')
+                            || has_short_flag(std::slice::from_ref(a), 'D')
+                            || has_short_flag(std::slice::from_ref(a), 'm')
+                            || has_short_flag(std::slice::from_ref(a), 'M')
+                            || has_short_flag(std::slice::from_ref(a), 'c')
+                            || has_short_flag(std::slice::from_ref(a), 'C')
+                            || matches!(a.as_str(), "--delete" | "--move" | "--copy")
+                    });
+                    if mutating {
+                        Err("mutating `git branch` flags disallowed")
+                    } else {
+                        Ok(())
+                    }
+                }
+                "remote" => {
+                    if sub_args.is_empty() || sub_args == ["-v"] || sub_args == ["--verbose"] {
+                        Ok(())
+                    } else {
+                        Err("mutating `git remote` disallowed")
+                    }
+                }
+                _ => Err("only read-only `git` subcommands allowed"),
+            }
+        }
+        "docker" | "podman" => {
+            let sub = args
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .map(String::as_str)
+                .unwrap_or("");
+            match sub {
+                "ps" | "images" | "inspect" | "version" | "info" => Ok(()),
+                "logs" => {
+                    if args.iter().any(|a| {
+                        a == "--follow" || has_short_flag(std::slice::from_ref(a), 'f')
+                    }) {
+                        Err("streaming container logs disallowed")
+                    } else {
+                        Ok(())
+                    }
+                }
+                "stats" => {
+                    if args.iter().any(|a| a == "--no-stream") {
+                        Ok(())
+                    } else {
+                        Err("container stats requires --no-stream")
+                    }
+                }
+                _ => Err("only read-only container queries allowed"),
+            }
+        }
+        _ => Err("binary not in read-only scout allowlist"),
     }
 }
 
@@ -1343,5 +1695,62 @@ ss -tulnp
         let (clean_benign, benign_count) = redact_secrets(benign);
         assert_eq!(benign_count, 0, "False redaction in:\n{clean_benign}");
         assert_eq!(clean_benign, benign);
+    }
+
+    #[test]
+    fn scout_probe_allowlist_permits_readonly_and_blocks_mutations() {
+        for safe in [
+            "ls -la",
+            "du -sh mystuf/* 2>/dev/null | sort -hr | head -n 5",
+            "df -h",
+            "lsblk -f",
+            "ss -tulnp",
+            "ip -4 -br addr show",
+            "ps aux | rg llama",
+            "lsof -i :8080",
+            "free -h",
+            "systemctl --user list-units --type=service",
+            "git status -sb",
+            "git log -n 5 --oneline",
+            "find . -maxdepth 2 -type f",
+            "docker ps -a",
+        ] {
+            assert!(
+                validate_readonly_scout_probe(safe).is_ok(),
+                "Expected safe probe allowed: {safe} -> {:?}",
+                validate_readonly_scout_probe(safe)
+            );
+        }
+
+        for unsafe_probe in [
+            "find . -maxdepth 2 -delete",
+            "find . -exec rm {} +",
+            "sed -i 's/a/b/' foo.txt",
+            "awk 'BEGIN{system(\"id\")}'",
+            "ip link set wlan0 down",
+            "systemctl --user stop llama-server.service",
+            "systemctl --user restart llama-server.service",
+            "cat ~/.ssh/id_ed25519",
+            "cat .env",
+            "head -n 5 ~/.config/ember-ghost-sh/meta_api_key",
+            "ls > out.txt",
+            "ls; rm -rf tmp",
+            "ls && id",
+            "echo $(whoami)",
+            "ls `whoami`",
+            "python3 -c 'print(1)'",
+            "bash -c 'ls'",
+            "curl -s https://example.com",
+            "tail -f /var/log/messages",
+            "sort -o out.txt in.txt",
+            "git branch -D feat",
+            "docker logs -f api",
+            "rm -rf ./target",
+        ] {
+            assert!(
+                validate_readonly_scout_probe(unsafe_probe).is_err(),
+                "Expected probe blocked: {unsafe_probe}"
+            );
+        }
     }
 }

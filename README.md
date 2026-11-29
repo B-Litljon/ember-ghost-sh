@@ -8,7 +8,9 @@ Type normal commands and run them directly, or type plain English and accept liv
 
 ## Why It Stands Out
 
-- **Zero-friction inline ghost text:** Literal commands (`ls -la`, `git status`, `cargo test`) execute immediately with zero LLM calls. Natural language (`find files over 100mb`, `kill port 8080`, `git undo last commit`) synthesizes a single-line command in the 7-row `ratatui` cockpit after a `550ms` debounce.
+- **Zero-friction inline ghost text + Context Radar:** Literal commands (`ls -la`, `git status`, `cargo test`) execute immediately with zero LLM calls. Natural language (`find files over 100mb`, `cd to mystuf develop`, `restart my local llama service`) synthesizes a single-line command grounded in 2-level `[FILES]`, `[PROJ]` stack/git/venv status, and on-demand `[SYS]` probes (`systemd`, mounts, `docker`, `ip`) triggered only when relevant.
+- **Plain-English "Teach Me" Breakdown (`Alt+H`):** Press `Alt+H` on any ghost suggestion, typed command, or last command to see a concise plain-English flag-by-flag breakdown above your prompt without losing your line.
+- **Safe Read-Only "Scout" Mode (`?? <goal>`):** Start with `?? ` and press `Enter` to either get a fast, probe-free plain-English answer for conceptual Linux questions (`?? is it safe to unplug after umount -l`) or run up to 2 strictly read-only inspection probes (`df`, `du`, `ss`, `systemctl status`, `git status`, etc. — enforced by a strict allowlist with an `8s` default timeout), summarize what it found, and tee up the next command for your approval.
 - **On-Demand Tool Grounding (`Ctrl+T` / `Alt+L` & `--learn`):** Instead of dumping hundreds of CLI manuals into every prompt, press `Ctrl+T` on any non-stock installed binary (like `agent-kb`, `ffmpeg`, `yt-dlp`, or `git worktree`) to run its local `--help` / `-h` / `man` safely in a 1.5s sandbox, compact it to `<= 1,400` chars, and inject it into `[TOOL_DOCS]` for accurate flags without token bloat.
 - **One-Key Failure Auto-Fix (`Ctrl+F` / `Alt+F` / `--auto-fix`):** When a command exits non-zero with a real error, press `Ctrl+F` to synthesize a corrected command directly from its captured stderr in `[HIST]` (skipping normal non-matches like `grep` exit `1` or `Ctrl+C`).
 - **Real Safety Guardrails (Not Just Colored Badges):** A local deterministic ruleset (`src/safety.rs`) upgrades risky model outputs (never downgrades), catches `rm -rf`, `sudo <danger>`, `| bash`, `dd`, `mkfs*`, `kill -9`, `git reset --hard`, `git push --force`, `find -delete`, system redirects, and sensitive file exfiltration (`~/.ssh`, `.env`, `meta_api_key`), and enforces a `y`-to-run confirmation gate on `[DESTRUCTIVE]` commands.
@@ -96,21 +98,48 @@ ember-ghost-sh --provider openai --api-url https://api.openai.com --model gpt-4o
 
 All non-Meta runs write strictly to `budget-dev.json` and `trace-dev.jsonl` (`$0.00` cost, official hackathon ledger untouched).
 
+### 3. Daily-Driver Transparent Bash Mode (`--wrap` / `--init bash`)
+
+Want your real `bash` environment (`export`, `.venv`, aliases, programmable `Tab` completion, job control) without the 7-row TUI cockpit? Run inside the transparent PTY wrapper:
+
+```bash
+# Standby mode in your real bash (press Alt+E anytime to wake/sleep inline ghost text)
+ember-ghost-sh --local --wrap
+
+# Start watching immediately (or omit --local to use Meta muse-ember-1.0)
+ember-ghost-sh --local --watch
+```
+
+Or bind `Alt+E` inside your normal `~/.bashrc` so you stay in stock `bash` until the moment you want AI help (anything already typed on the prompt carries straight into `--wrap --watch`):
+
+```bash
+# Test once in your current shell (local llama-server on :8015)
+eval "$(ember-ghost-sh --local --init bash)"
+
+# Or add to ~/.bashrc for Meta muse-ember-1.0 / local use:
+# eval "$(ember-ghost-sh --local --init bash)"
+```
+
+Inside `--wrap`, inline ghost suggestions, `[MOD]`/`[DESTRUCTIVE]` risk badges, `y`-to-run safety gates, `^T` tool learning, `^F` auto-fix, and secret scrubbing all work right at your native bash cursor and go completely idle when toggled off (`Alt+E`) or inside full-screen apps (`vim`, `htop`, `ssh`).
+
 ---
 
 ## Keyboard Shortcuts
 
 | Key | Action |
 |---|---|
-| `Tab` | Accept full ghost command; if no ghost is shown, complete local file/dir path; if no path matches, force AI synthesis |
+| `Alt+E` | **(--wrap / `--init bash`)** Wake or sleep the transparent background ghost watcher (`STANDBY <-> WATCHING`) |
+| `Alt+H` | **Teach Me:** plain-English breakdown of the active ghost, input line, or last command (`--explain`) |
+| `?? <goal>` + `Enter` | **Safe Read-Only Scout:** run up to 2 allowlisted read-only probes, explain finding, tee up next command (`--scout`) |
+| `Tab` | Accept full ghost command; in cockpit if no ghost is shown, complete local file/dir path (or force AI); in `--wrap`, falls back to native bash completion |
 | `Right Arrow` (`→`) | Move cursor right, or peel the next token from the ghost command |
 | `Ctrl+T` / `Alt+L` | **Learn tool docs** (`--help` / `-h` / `man`) for the detected or cursor tool and pin to `[TOOL_DOCS]` |
 | `Alt+X` | Clear all pinned `[TOOL_DOCS]` entries |
-| `Ctrl+F` / `Alt+F` | **Auto-Fix** the last actionable failed command using its stderr in `[HIST]` |
-| `Ctrl+G` / `Alt+G` | Force immediate AI synthesis on current input (bypasses debounce and trigger gate) |
-| `Ctrl+L` (or `clear`) | Clear terminal screen and re-anchor inline cockpit (`Ctrl+L` keeps current input) |
-| `Ctrl+C` | Cancel typing / ghost, or send `SIGINT` (press twice for `SIGKILL`) to a running streaming command |
-| `Up` / `Down` | Browse persistent command history while preserving your in-progress draft |
+| `Ctrl+F` / `Alt+F` | **Auto-Fix** the last actionable failed command using its stderr in `[HIST]` (`Ctrl+F` in `--wrap` when line is empty) |
+| `Ctrl+G` / `Alt+G` | Force immediate AI synthesis on current input (`Ctrl+G` in `--wrap`) |
+| `Ctrl+L` (or `clear`) | Clear terminal screen (`Ctrl+L` keeps current input) |
+| `Ctrl+C` | Cancel typing / ghost, or send `SIGINT` (press twice in cockpit for `SIGKILL`) to a running command |
+| `Up` / `Down` | Browse command history (`0600` cockpit history or native `~/.bash_history` in `--wrap`) |
 | `Ctrl+A` / `Ctrl+E` | Jump cursor to start / end of line |
 | `Ctrl+W` / `Ctrl+U` | Delete previous word / clear line |
 | `Esc` | Dismiss active ghost suggestion and cancel in-flight synthesis |
@@ -132,7 +161,12 @@ All non-Meta runs write strictly to `budget-dev.json` and `trace-dev.jsonl` (`$0
 | `--api-key <key>` | Override API key |
 | `--learn <tool>` | Pre-pin local `--help`/`-h`/`man` docs into `[TOOL_DOCS]` (repeatable; supports `"git worktree"`) |
 | `--auto-fix` | Automatically synthesize a fix whenever a command exits non-zero |
+| `--wrap` | Run inside transparent real bash PTY wrapper (`Alt+E` toggles live ghost) |
+| `--watch` | Start `--wrap` with live ghost watching enabled immediately |
+| `--init <shell>` | Print shell hotkey integration snippet (supported: `bash`) |
 | `--synth "<intent>"` | Synthesize one command headlessly as JSON and exit |
+| `--explain "<cmd>"` | Explain a command in plain English as JSON and exit |
+| `--scout "<goal>"` | Run Safe Read-Only Scout workflow headlessly as JSON and exit |
 | `--bench` | Run the 12-task showcase benchmark suite and print a Markdown report |
 | `--bench-out <path>` | Save the `--bench` Markdown report to `<path>` |
 | `--monitor` | Open full-screen live token, cache, latency, and spend dashboard (500ms refresh) |
@@ -150,6 +184,7 @@ All non-Meta runs write strictly to `budget-dev.json` and `trace-dev.jsonl` (`$0
 | `EMBER_PROVIDER` / `EMBER_MODEL` / `EMBER_API_URL` | Backend defaults overridable by CLI flags |
 | `EMBER_BUDGET_CAP_USD` | Official budget hard cap, clamped to `0.01..=9.95` (default `9.50`) |
 | `EMBER_DEBOUNCE_MS` | Keystroke synthesis debounce in ms, clamped to `150..=3000` (default `550`) |
+| `EMBER_SCOUT_TIMEOUT_MS` | Scout read-only probe timeout in ms, clamped to `1000..=20000` (default `8000`) |
 | `EMBER_ENABLE_THINKING` | Set `1` to stop passing `"enable_thinking": false` to local servers |
 | `EMBER_REASONING_EFFORT` | Optional reasoning effort override for non-Meta providers |
 | `XDG_STATE_HOME` / `XDG_CONFIG_HOME` | Override state (`budget.json`, `trace.jsonl`, `history`) and key file directories |
@@ -161,7 +196,7 @@ All non-Meta runs write strictly to `budget-dev.json` and `trace-dev.jsonl` (`$0
 - **Destructive confirmation gate:** Any command rated `[DESTRUCTIVE]` by either the model or the local analyzer requires pressing `y` before execution; any other key cancels and returns the command to your input line for editing.
 - **Secret scrubbing:** Secrets matching `.env`/`KEY=VAL` labels, `Bearer` headers, basic-auth URLs, PEM private keys, or known token prefixes (`sk-`, `hf_`, `ghp_`, `glpat-`, `xox*`, `AIza`, `AKIA`, JWTs) are scrubbed locally before entering `[HIST]`, `trace.jsonl`, or persistent history (`0600`).
 - **Known architectural boundaries:**
-  - `cd` updates persist across commands (`EMBER_PWD_FILE`), while transient shell state (`export`, `source .venv/bin/activate`, `alias`) only lives inside a single command line (chain with `&&` when needed).
+  - In the TUI cockpit, `cd` updates persist across commands (`EMBER_PWD_FILE`), while transient shell state (`export`, `source .venv/bin/activate`, `alias`) only lives inside a single command line (chain with `&&` or use `--wrap` / `--watch` for full persistent interactive bash state).
   - Running multiple concurrent `ember-ghost-sh` instances against the same ledger lacks cross-process file locking on `budget.json` (`trace.jsonl` still appends atomically via `O_APPEND`).
   - Unlabeled single-line secret dumps (e.g., `cat` on a file containing only an unprefixed raw token) cannot be matched by key-name heuristics.
 
