@@ -7,10 +7,10 @@ This guide opens a clean `120x36` camera stage where you start in **regular `bas
 ## 1. Quick Start Commands
 
 ```bash
-# Free local rehearsal stage (uses local server in budget-dev.json; zero Meta spend)
+# Free local rehearsal stage (requires local OpenAI-compatible server on :8015; zero Meta spend)
 ember-demo --local --reset
 
-# Live hackathon take (uses Meta muse-ember-1.0; official budget.json)
+# Live hackathon take (uses Meta muse-ember-1.0; ~0.4 cents per full walkthrough)
 ember-demo --reset
 
 # Optional: archive previous official telemetry into ~/.local/state/ember-ghost-sh/archive/ right before your final take
@@ -51,7 +51,12 @@ Recording clean silent video first lets you focus on typing cleanly without rush
    ```
    *(Press `Alt+E` -> Ember wakes silently in place and suggests `ss -tulnp`.)*
 3. Press **`Right Arrow`** once to peel a token (optional), then **`Tab`** -> **`Enter`**.
-   - **Voiceover:** *"Most AI shells lock you inside a separate wrapper app. `ember-ghost-sh` sits quietly in regular bash until you tap `Alt+E`—preserving your exports, aliases, and subshells while feeding live project context to Meta `muse-ember-1.0`."*
+4. Show a multi-folder **Auto Directory Scout** jump (privacy-safe):
+   ```text
+   cd ../..
+   ```
+   *(Press `Enter`, then type `cd to ember-ghost-sh` -> ghost suggests the exact path back into `ember-ghost-sh` with zero `find`/`fd` -> **`Tab`** -> **`Enter`**.)*
+   - **Voiceover:** *"Most AI shells lock you inside a separate wrapper app. `ember-ghost-sh` sits quietly in regular bash until you tap `Alt+E`—preserving your exports, aliases, and subshells while scouting 5 directory levels deep for Meta `muse-ember-1.0`."*
 
 ---
 
