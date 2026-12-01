@@ -39,7 +39,7 @@ const NL_CUE_WORDS: &[&str] = &[
     "where", "which", "why", "me", "it", "them", "keep", "keeping", "undo", "delete", "remove",
     "show", "list", "print", "check", "count", "sort", "sorted", "size", "sizes", "name",
     "names", "today", "ago", "compress", "extract", "search", "replace", "big", "large",
-    "empty", "duplicate", "modified",
+    "empty", "duplicate", "modified", "nav", "navigate", "goto", "jump",
 ];
 
 fn is_nl_cue(token: &str) -> bool {
@@ -226,13 +226,18 @@ impl EnvProfile {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn should_synthesize(&self, raw_input: &str) -> Option<String> {
+        self.should_synthesize_in(raw_input, Path::new("."))
+    }
+
+    pub fn should_synthesize_in(&self, raw_input: &str, cwd: &Path) -> Option<String> {
         let trimmed = raw_input.trim();
         if trimmed.is_empty() {
             return None;
         }
 
-        if trimmed.starts_with("??") {
+        if trimmed.starts_with("??") || trimmed == ":scout" || trimmed.starts_with(":scout ") {
             return None;
         }
 
@@ -277,6 +282,42 @@ impl EnvProfile {
             return None;
         }
 
+        if first == "cd" {
+            if tokens[1..].iter().any(|t| t.starts_with('-')) {
+                return None;
+            }
+            if tokens.len() == 2 {
+                let target = tokens[1];
+                if target.len() < 3
+                    || matches!(target, "~" | "." | ".." | "-")
+                    || target.starts_with('/')
+                    || target.starts_with("./")
+                    || target.starts_with("../")
+                    || target.starts_with("~/")
+                    || target.contains(['$', '*', '?', '['])
+                {
+                    return None;
+                }
+                if cwd.join(target).is_dir() {
+                    return None;
+                }
+                if let Some((parent_rel, leaf)) = target.rsplit_once('/') {
+                    let parent_dir = cwd.join(parent_rel);
+                    if parent_dir.is_dir()
+                        && (leaf.is_empty() || has_immediate_dir_prefix(&parent_dir, leaf))
+                    {
+                        return None;
+                    }
+                    return Some(trimmed.to_string());
+                }
+                if has_immediate_dir_prefix(cwd, target) {
+                    return None;
+                }
+                return Some(trimmed.to_string());
+            }
+            return Some(trimmed.to_string());
+        }
+
         if tokens[1..]
             .iter()
             .any(|t| t.starts_with('-') || t.contains('/') || t.starts_with("~/"))
@@ -285,10 +326,6 @@ impl EnvProfile {
         }
 
         let cue_count = tokens[1..].iter().filter(|t| is_nl_cue(t)).count();
-
-        if first == "cd" && tokens.len() >= 3 {
-            return Some(trimmed.to_string());
-        }
 
         if is_file_or_lookup_cmd(first) {
             return (tokens.len() >= 3 && cue_count >= 2).then(|| trimmed.to_string());
@@ -322,6 +359,33 @@ impl EnvProfile {
             None
         }
     }
+}
+
+fn has_immediate_dir_prefix(dir: &Path, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let want = prefix.to_ascii_lowercase();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten().take(200) {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !name.to_ascii_lowercase().starts_with(&want) {
+            continue;
+        }
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+            Ok(ft) => ft.is_dir(),
+            Err(_) => false,
+        };
+        if is_dir {
+            return true;
+        }
+    }
+    false
 }
 
 const MAX_CWD_SCAN_ENTRIES: usize = 200;
@@ -507,6 +571,44 @@ mod tests {
             Some("cd to mystuf develop".to_string())
         );
         assert_eq!(p.should_synthesize("cd src"), None);
+    }
+
+    #[test]
+    fn cd_synthesizes_when_target_is_not_immediate_subdir() {
+        let p = mock_profile();
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        fs::create_dir(dir.path().join("Documents")).unwrap();
+
+        // Immediate child dir, Tab-completable prefix, short token, or special targets stay literal.
+        assert_eq!(p.should_synthesize_in("cd src", dir.path()), None);
+        assert_eq!(p.should_synthesize_in("cd Doc", dir.path()), None);
+        assert_eq!(p.should_synthesize_in("cd sr", dir.path()), None);
+        assert_eq!(p.should_synthesize_in("cd ..", dir.path()), None);
+        assert_eq!(p.should_synthesize_in("cd ~", dir.path()), None);
+        assert_eq!(p.should_synthesize_in("cd -", dir.path()), None);
+        assert_eq!(p.should_synthesize_in("cd ./src", dir.path()), None);
+        assert_eq!(p.should_synthesize_in("cd /tmp", dir.path()), None);
+        assert_eq!(p.should_synthesize_in(":scout", dir.path()), None);
+        assert_eq!(p.should_synthesize_in(":scout 2", dir.path()), None);
+
+        // Non-immediate partial dir or uncompletable partial subpath triggers synthesis.
+        assert_eq!(
+            p.should_synthesize_in("cd ember", dir.path()),
+            Some("cd ember".to_string())
+        );
+        assert_eq!(
+            p.should_synthesize_in("cd mystuf/dev/emb", dir.path()),
+            Some("cd mystuf/dev/emb".to_string())
+        );
+        assert_eq!(
+            p.should_synthesize_in("cd to mystuf/dev", dir.path()),
+            Some("cd to mystuf/dev".to_string())
+        );
+        assert_eq!(
+            p.should_synthesize_in("nav ember sh", dir.path()),
+            Some("nav ember sh".to_string())
+        );
     }
 
     #[test]

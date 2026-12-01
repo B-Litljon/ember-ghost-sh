@@ -21,7 +21,10 @@ use crate::assist::{
     ScoutProgress, MAX_SCOUT_PROBES,
 };
 use crate::budget::{self, BudgetLedger, PersistedBudget, DEFAULT_HARD_CAP_USD};
-use crate::context::invalidate_context_cache;
+use crate::context::{
+    cmd_may_mutate_dirs, invalidate_context_cache, invalidate_dir_scout_cache,
+    logical_current_dir, DirScoutConfig,
+};
 use crate::profiler::{current_git_branch, EnvProfile};
 use crate::prompt::{GhostPrediction, RiskLevel, RollingHistory};
 use crate::safety::assess_command_risk;
@@ -31,8 +34,9 @@ use crate::synthesizer::{
 };
 use crate::tools::{detect_tool_in_input, fetch_tool_help, ToolDoc, MAX_PINNED_TOOLS};
 use crate::{
-    build_autofix_intent, byte_idx, delete_prev_word, is_actionable_failure, sanitize_stream_line,
-    truncate_chars_ellipsis, BoundedStreamCapture, FailedCommand, PendingConfirm, RAW_TTY_ACTIVE,
+    apply_inline_scout_command, build_autofix_intent, byte_idx, cycle_scout_depth_and_save,
+    delete_prev_word, is_actionable_failure, sanitize_stream_line, truncate_chars_ellipsis,
+    BoundedStreamCapture, FailedCommand, PendingConfirm, RAW_TTY_ACTIVE,
 };
 
 const APPLY_BUF_SEQ: &[u8] = b"\x1b[29;9~";
@@ -47,6 +51,9 @@ pub fn print_init_script(
     overrides: &CliOverrides,
     auto_fix: bool,
     learn_tools: &[String],
+    scout_depth: Option<usize>,
+    scout_up: Option<usize>,
+    no_scout_home: bool,
 ) -> Result<()> {
     if !shell.eq_ignore_ascii_case("bash") {
         bail!("Unsupported shell '{shell}' for --init (supported: bash)");
@@ -56,7 +63,15 @@ pub fn print_init_script(
         .map(|p| p.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "ember-ghost-sh".to_string());
-    let script = render_bash_init_script(&exe, overrides, auto_fix, learn_tools);
+    let script = render_bash_init_script(
+        &exe,
+        overrides,
+        auto_fix,
+        learn_tools,
+        scout_depth,
+        scout_up,
+        no_scout_home,
+    );
     print!("{script}");
     io::stdout().flush()?;
     Ok(())
@@ -67,6 +82,9 @@ pub fn render_bash_init_script(
     overrides: &CliOverrides,
     auto_fix: bool,
     learn_tools: &[String],
+    scout_depth: Option<usize>,
+    scout_up: Option<usize>,
+    no_scout_home: bool,
 ) -> String {
     let mut flags: Vec<String> = Vec::new();
     if let Some(p) = overrides.provider.as_deref() {
@@ -91,6 +109,17 @@ pub fn render_bash_init_script(
     for tool in learn_tools {
         flags.push("--learn".to_string());
         flags.push(shell_single_quote(tool));
+    }
+    if let Some(d) = scout_depth {
+        flags.push("--scout-depth".to_string());
+        flags.push(d.to_string());
+    }
+    if let Some(u) = scout_up {
+        flags.push("--scout-up".to_string());
+        flags.push(u.to_string());
+    }
+    if no_scout_home {
+        flags.push("--no-scout-home".to_string());
     }
     let extra = if flags.is_empty() {
         String::new()
@@ -757,6 +786,7 @@ struct WrapSession {
     profile: EnvProfile,
     cwd: PathBuf,
     git_branch: Option<String>,
+    scout_cfg: DirScoutConfig,
     provider: ProviderKind,
     model_name: String,
     offline_mode: bool,
@@ -854,7 +884,7 @@ impl WrapSession {
         self.allow_empty_input_ghost = false;
 
         let next_intent = if self.watching && self.can_dispatch_ai() {
-            self.profile.should_synthesize(&self.input)
+            self.profile.should_synthesize_in(&self.input, &self.cwd)
         } else {
             None
         };
@@ -885,6 +915,7 @@ impl WrapSession {
                     immediate,
                     cwd: self.cwd.clone(),
                     git_branch: self.git_branch.clone(),
+                    scout_cfg: self.scout_cfg,
                     tool_docs: self.pinned_tools_vec(),
                     history: self.history.clone(),
                     intent,
@@ -932,6 +963,7 @@ impl WrapSession {
                 immediate: true,
                 cwd: self.cwd.clone(),
                 git_branch: self.git_branch.clone(),
+                scout_cfg: self.scout_cfg,
                 tool_docs: self.pinned_tools_vec(),
                 history: self.history.clone(),
                 intent,
@@ -972,6 +1004,7 @@ impl WrapSession {
                 immediate: true,
                 cwd: self.cwd.clone(),
                 git_branch: self.git_branch.clone(),
+                scout_cfg: self.scout_cfg,
                 tool_docs: self.pinned_tools_vec(),
                 history: self.history.clone(),
                 intent,
@@ -1142,6 +1175,23 @@ impl WrapSession {
             return write_all_fd(master_fd, b"\r");
         }
 
+        if line == ":scout" || line.starts_with(":scout ") {
+            self.cancel_inflight();
+            self.ghost = None;
+            self.peeling_tokens = false;
+            self.input.clear();
+            self.cursor = 0;
+            self.cursor_at_end = true;
+            self.shadow_dirty = false;
+            self.edited_since_dirty = false;
+            self.apply_buf_to_bash(master_fd, "")?;
+            match apply_inline_scout_command(&line, &mut self.scout_cfg) {
+                Ok(msg) => self.status_toast = Some((msg, ToastKind::Info)),
+                Err(msg) => self.status_toast = Some((msg, ToastKind::Err)),
+            }
+            return Ok(());
+        }
+
         if let Some(rest) = line.strip_prefix("??") {
             let goal = rest.trim().to_string();
             if goal.len() < 3 {
@@ -1230,20 +1280,7 @@ impl WrapSession {
         }
 
         if let Some(ref confirm) = self.pending_confirm {
-            let full = format!(
-                "  ! DESTRUCTIVE ({}) — press 'y' to run, other key cancels",
-                confirm.reason
-            );
-            let shown = if full.chars().count() <= avail_cols {
-                full
-            } else if avail_cols >= 22 {
-                truncate_chars_ellipsis(
-                    &format!("  ! [DESTRUCTIVE] ({}) y/N", confirm.reason),
-                    avail_cols,
-                )
-            } else {
-                truncate_chars_ellipsis("  ! [DESTRUCTIVE] y/N", avail_cols)
-            };
+            let shown = format_destructive_confirm_overlay(&confirm.reason, avail_cols);
             return Some(wrap_overlay_seq(&format!("\x1b[1;31m{shown}")));
         }
 
@@ -1380,6 +1417,7 @@ enum StdinTok<'a> {
     AltE,
     AltH,
     AltL,
+    AltS,
     AltX,
     CtrlC,
     CtrlF,
@@ -1422,6 +1460,10 @@ fn next_stdin_token<'a>(bytes: &'a [u8], pos: &mut usize) -> StdinTok<'a> {
         if b1 == b'l' || b1 == b'L' {
             *pos += 2;
             return StdinTok::AltL;
+        }
+        if b1 == b's' || b1 == b'S' {
+            *pos += 2;
+            return StdinTok::AltS;
         }
         if b1 == b'x' || b1 == b'X' {
             *pos += 2;
@@ -1617,10 +1659,45 @@ fn spawn_fd_reader_thread(
     })
 }
 
+fn render_wrap_banner(
+    start_watching: bool,
+    provider: ProviderKind,
+    model_name: &str,
+    scout_depth: usize,
+) -> String {
+    let badge = provider.as_badge_str();
+    let depth_tag = if scout_depth == 0 {
+        "off".to_string()
+    } else {
+        format!("d{scout_depth}")
+    };
+    if start_watching {
+        format!(
+            "\x1b[1;36m\u{25cf} ember-ghost\x1b[0m \x1b[90m[{badge} {model_name}]\x1b[0m\r\n\
+             \x1b[90m  \x1b[36mAlt+E \x1b[90m  sleep / wake ghost\r\n\
+             \x1b[90m  \x1b[36mTab   \x1b[90m  accept command\r\n\
+             \x1b[90m  \x1b[36mRight \x1b[90m  accept next word\r\n\
+             \x1b[90m  \x1b[36mAlt+H \x1b[90m  explain command\r\n\
+             \x1b[90m  \x1b[36mAlt+S \x1b[90m  cycle scout depth ({depth_tag})\r\n\
+             \x1b[90m  \x1b[36m??    \x1b[90m  read-only scout\r\n\
+             \x1b[90m  \x1b[36m^T    \x1b[90m  learn tool docs\r\n\
+             \x1b[90m  \x1b[36m^F    \x1b[90m  auto-fix failed cmd\r\n\
+             \x1b[90m  \x1b[36m:scout\x1b[90m  set depth (:scout 0..10)\x1b[0m\r\n"
+        )
+    } else {
+        format!(
+            "\x1b[90m\u{25cb} ember-ghost standby [{badge} {model_name}]\r\n\
+             \x1b[90m  \x1b[36mAlt+E \x1b[90m  wake live ghost\x1b[0m\r\n"
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run_wrap(
     cfg: BackendConfig,
     profile: EnvProfile,
     static_prefix: String,
+    scout_cfg: DirScoutConfig,
     initial_docs: VecDeque<ToolDoc>,
     initial_cache: HashMap<String, ToolDoc>,
     start_watching: bool,
@@ -1696,7 +1773,7 @@ pub async fn run_wrap(
     let mut shutdown_r = FdGuard::new(pipe_fds[0]);
     let mut shutdown_w = FdGuard::new(pipe_fds[1]);
 
-    let cwd = env::current_dir()?;
+    let cwd = logical_current_dir()?;
     let git_branch = current_git_branch(&cwd);
 
     let raw_bash_fd = slave_guard.raw();
@@ -1744,19 +1821,7 @@ pub async fn run_wrap(
     let mut raw_tty = RawTerminalGuard::enter_if_tty(libc::STDIN_FILENO)?;
 
     let mut stdout = io::stdout();
-    let banner = if start_watching {
-        format!(
-            "\x1b[90m\u{25cf} ember-ghost watching [{} {}] \u{2014} Alt+E: sleep \u{2022} Tab: accept \u{2022} Alt+H: explain \u{2022} ??: scout \u{2022} ^T: tool \u{2022} ^F: fix\x1b[0m\r\n",
-            provider.as_badge_str(),
-            model_name
-        )
-    } else {
-        format!(
-            "\x1b[90m\u{25cb} ember-ghost standby [{} {}] \u{2014} press Alt+E anytime to toggle live ghost\x1b[0m\r\n",
-            provider.as_badge_str(),
-            model_name
-        )
-    };
+    let banner = render_wrap_banner(start_watching, provider, &model_name, scout_cfg.depth);
     stdout.write_all(banner.as_bytes())?;
     stdout.flush()?;
 
@@ -1787,6 +1852,7 @@ pub async fn run_wrap(
         profile,
         cwd,
         git_branch,
+        scout_cfg,
         provider,
         model_name,
         offline_mode,
@@ -1958,6 +2024,9 @@ pub async fn run_wrap(
                                 invalidate_context_cache();
                                 let cmd_label = executed_cmd
                                     .unwrap_or_else(|| "(shell command)".to_string());
+                                if cmd_may_mutate_dirs(&cmd_label) {
+                                    invalidate_dir_scout_cache();
+                                }
                                 let scrubbed = session.history.push(
                                     cmd_label.clone(),
                                     exit_code,
@@ -2336,6 +2405,10 @@ pub async fn run_wrap(
                                 ToastKind::Dim,
                             ));
                         }
+                        StdinTok::AltS => {
+                            let msg = cycle_scout_depth_and_save(&mut session.scout_cfg);
+                            session.status_toast = Some((msg, ToastKind::Info));
+                        }
                         StdinTok::CtrlF => {
                             if !session.shadow_dirty && session.input.is_empty() {
                                 session.trigger_autofix();
@@ -2634,6 +2707,7 @@ async fn run_wrap_scout(
     let synth = session.synthesizer.clone();
     let cwd = session.cwd.clone();
     let git_branch = session.git_branch.clone();
+    let scout_cfg = session.scout_cfg;
     let pinned = session.pinned_tools_vec();
     let mut scout_history = session.history.clone();
 
@@ -2643,6 +2717,7 @@ async fn run_wrap_scout(
             &ledger,
             &cwd,
             git_branch.as_deref(),
+            scout_cfg,
             &pinned,
             &mut scout_history,
             goal,
@@ -2721,6 +2796,19 @@ async fn run_wrap_scout(
         }
     }
     Ok(())
+}
+
+fn format_destructive_confirm_overlay(reason: &str, avail_cols: usize) -> String {
+    let full = format!(
+        "  ! DESTRUCTIVE — press 'y' to run, other key cancels ({reason})"
+    );
+    if full.chars().count() <= avail_cols {
+        full
+    } else if avail_cols >= 22 {
+        truncate_chars_ellipsis(&format!("  ! [DESTRUCTIVE] y/N ({reason})"), avail_cols)
+    } else {
+        truncate_chars_ellipsis("  ! y/N [DESTRUCTIVE]", avail_cols)
+    }
 }
 
 #[cfg(test)]
@@ -2804,10 +2892,13 @@ mod tests {
             &overrides,
             true,
             &["agent-kb".into(), "git worktree".into()],
+            Some(4),
+            Some(2),
+            true,
         );
         assert!(script.contains("EMBER_WRAP_ACTIVE"));
         assert!(script.contains("EMBER_SEED_LINE=\"$__seed\""));
-        assert!(script.contains("'/home/user/.local/bin/ember-ghost-sh' --wrap --watch --local --api-url 'http://127.0.0.1:8015' --auto-fix --learn 'agent-kb' --learn 'git worktree'"));
+        assert!(script.contains("'/home/user/.local/bin/ember-ghost-sh' --wrap --watch --local --api-url 'http://127.0.0.1:8015' --auto-fix --learn 'agent-kb' --learn 'git worktree' --scout-depth 4 --scout-up 2 --no-scout-home"));
         assert!(script.contains(r#""\ee": __ember_activate_wrap"#));
     }
 
@@ -2820,6 +2911,10 @@ mod tests {
         let mut p2 = 0;
         assert!(matches!(next_stdin_token(b"\x1bE", &mut p2), StdinTok::AltE));
         assert_eq!(p2, 2);
+
+        let mut p3 = 0;
+        assert!(matches!(next_stdin_token(b"\x1bs", &mut p3), StdinTok::AltS));
+        assert_eq!(p3, 2);
     }
 
     #[test]
@@ -2827,5 +2922,71 @@ mod tests {
         let seq = wrap_overlay_seq("\x1b[32m  \u{21e5} ls -la");
         assert!(seq.starts_with("\x1b7\x1b[?7l"));
         assert!(seq.ends_with("\x1b[0m\x1b[?7h\x1b8"));
+    }
+
+    #[test]
+    fn wrap_banner_prints_one_shortcut_per_line_within_portrait_width() {
+        fn strip_ansi(s: &str) -> String {
+            let mut out = String::new();
+            let mut chars = s.chars();
+            while let Some(c) = chars.next() {
+                if c == '\x1b' && chars.next() == Some('[') {
+                    for nc in chars.by_ref() {
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+
+        let banner = render_wrap_banner(true, ProviderKind::MetaMuse, "muse-ember-1.0", 5);
+        let plain = strip_ansi(&banner);
+        let lines: Vec<&str> = plain.lines().collect();
+        assert_eq!(lines.len(), 10, "expected header + 9 shortcut lines:\n{plain}");
+        for line in &lines {
+            assert!(
+                string_display_width(line) <= 38,
+                "banner line exceeds 38 cols (portrait phone width): {line:?}"
+            );
+        }
+        assert!(lines[0].contains("ember-ghost [META muse-ember-1.0]"));
+        assert!(lines[1].contains("Alt+E"));
+        assert!(lines[2].contains("Tab"));
+        assert!(lines[3].contains("Right"));
+        assert!(lines[4].contains("Alt+H"));
+        assert!(lines[5].contains("Alt+S") && lines[5].contains("(d5)"));
+        assert!(lines[6].contains("??"));
+        assert!(lines[7].contains("^T"));
+        assert!(lines[8].contains("^F"));
+        assert!(lines[9].contains(":scout"));
+
+        let off_banner = strip_ansi(&render_wrap_banner(true, ProviderKind::Local, "lfm3-vl-2b", 0));
+        assert!(off_banner.contains("(off)"));
+
+        let standby = strip_ansi(&render_wrap_banner(false, ProviderKind::MetaMuse, "muse-ember-1.0", 5));
+        assert_eq!(standby.lines().count(), 2);
+        assert!(standby.contains("Alt+E"));
+    }
+
+    #[test]
+    fn destructive_confirm_overlay_keeps_yn_visible_when_narrow() {
+        let wide = format_destructive_confirm_overlay("recursive/force delete", 90);
+        assert!(wide.contains("press 'y' to run"));
+        assert!(wide.contains("recursive/force delete"));
+
+        let medium = format_destructive_confirm_overlay("recursive/force delete", 43);
+        assert!(medium.chars().count() <= 43);
+        assert!(
+            medium.contains("y/N"),
+            "43-col overlay truncated y/N off the right edge: {medium:?}"
+        );
+
+        let narrow = format_destructive_confirm_overlay("recursive/force delete", 12);
+        assert!(narrow.chars().count() <= 12);
+        assert!(narrow.contains("y/N"), "12-col overlay lost y/N: {narrow:?}");
     }
 }

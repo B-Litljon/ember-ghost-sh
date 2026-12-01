@@ -116,11 +116,18 @@ RISK RUBRIC:
 
 RULES:
 1. Prefer modern tools when listed in INSTALLED_TOOLS (e.g., `ip` over `ifconfig`, `ss` over `netstat`, `rg` over `grep`), and use exact syntax from [TOOL_DOCS] whenever provided.
-2. Resolve pronouns and partial names using exact paths, units, and toolchains from [FILES], [PROJ], [SYS], and [HIST] (expand partial folder names to matching [FILES] entries; run Rust tasks via `cargo <subcmd>`; query [SYS] user_units via `systemctl --user <subcmd> <unit>`).
+2. Resolve pronouns and partial/fuzzy folder names using exact paths, units, and toolchains from [DIR_SCOUT], [HOME_SCOUT], [ANCESTOR_SCOUT], [DIR_MATCHES], [FILES], [PROJ], [SYS], and [HIST]. For cd/navigation, emit direct `cd <exact_path>` (shell-quoting spaces or special characters) from the scouted paths rather than guessing or running `find`/`fd` unless no matching directory is listed. Run Rust tasks via `cargo <subcmd>`; query [SYS] user_units via `systemctl --user <subcmd> <unit>`.
 3. Single-line Bash syntax only; never wrap in backticks or add trailing newlines.
 4. Keep "w" <= 8 words.
 
 FEW-SHOT EXAMPLES:
+[HOME_SCOUT root=~ depth=5 dirs=2]
+~/mystuf/development/{{build-A-bot, ember-ghost-sh}}
+[CWD] /home/demo/a/b/c/d/e
+[HIST] none
+[INTENT] cd to ember sh
+{{"c":"cd ~/mystuf/development/ember-ghost-sh","r":"s","w":"jump to ember-ghost-sh directory"}}
+
 [HIST] none
 [INTENT] read networks available and list them back
 {{"c":"nmcli device wifi list","r":"s","w":"scan and list visible Wi-Fi networks"}}
@@ -186,22 +193,36 @@ fn format_tool_docs_block(tool_docs: &[crate::tools::ToolDoc]) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_dynamic_user_turn_with_radar(
+pub fn build_dynamic_user_turn_full(
     cwd: &Path,
     git_branch: Option<&str>,
     cwd_files: &[String],
     proj_line: Option<&str>,
     sys_block: Option<&str>,
+    dir_scout_block: Option<&str>,
+    home_scout_block: Option<&str>,
+    dir_matches_line: Option<&str>,
     tool_docs: &[crate::tools::ToolDoc],
     history: &RollingHistory,
     intent: &str,
 ) -> String {
-    let mut out = format!(
-        "[CWD] {}\n[GIT] {}\n[FILES] {}",
+    let mut out = String::new();
+    // Place stable [HOME_SCOUT]/[ANCESTOR_SCOUT] at byte 0 so prompt caching survives `cd` and [HIST] updates.
+    if let Some(hs) = home_scout_block.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(hs);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "[CWD] {}\n[GIT] {}",
         cwd.display(),
         git_branch.unwrap_or("none"),
-        format_cwd_files(cwd_files, 520),
-    );
+    ));
+    if let Some(ds) = dir_scout_block.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push('\n');
+        out.push_str(ds);
+    }
+    out.push_str("\n[FILES] ");
+    out.push_str(&format_cwd_files(cwd_files, 520));
     if let Some(proj) = proj_line.map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str("\n[PROJ] ");
         out.push_str(proj);
@@ -213,11 +234,43 @@ pub fn build_dynamic_user_turn_with_radar(
     out.push_str(&format_tool_docs_block(tool_docs));
     out.push_str("\n[HIST]\n");
     out.push_str(&history.format_compact());
+    if let Some(dm) = dir_matches_line.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("\n[DIR_MATCHES] ");
+        out.push_str(dm);
+    }
     out.push_str("\n[INTENT] ");
     out.push_str(intent.trim());
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn build_dynamic_user_turn_with_radar(
+    cwd: &Path,
+    git_branch: Option<&str>,
+    cwd_files: &[String],
+    proj_line: Option<&str>,
+    sys_block: Option<&str>,
+    tool_docs: &[crate::tools::ToolDoc],
+    history: &RollingHistory,
+    intent: &str,
+) -> String {
+    build_dynamic_user_turn_full(
+        cwd,
+        git_branch,
+        cwd_files,
+        proj_line,
+        sys_block,
+        None,
+        None,
+        None,
+        tool_docs,
+        history,
+        intent,
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_dynamic_user_turn(
     cwd: &Path,
     git_branch: Option<&str>,
@@ -383,5 +436,41 @@ mod tests {
         let with_docs =
             build_dynamic_user_turn(Path::new("/tmp"), None, &[], &docs, &hist, "search kb");
         assert!(with_docs.contains("[TOOL_DOCS]\n### agent-kb (--help)\nUsage: agent-kb query"));
+    }
+
+    #[test]
+    fn dynamic_user_turn_full_places_home_scout_first_for_prefix_caching() {
+        let hist = RollingHistory::default();
+        let turn = build_dynamic_user_turn_full(
+            Path::new("/home/user/deep"),
+            Some("main"),
+            &["src/".into()],
+            Some("rust(Cargo.toml -> cargo)"),
+            None,
+            Some("[DIR_SCOUT root=. depth=5 dirs=2]\n./{src, tests}"),
+            Some("[HOME_SCOUT root=~ depth=5 dirs=3]\n~/mystuf/development"),
+            Some("~/mystuf/development/ember-ghost-sh/"),
+            &[],
+            &hist,
+            "cd to ember sh",
+        );
+
+        let home_pos = turn.find("[HOME_SCOUT").unwrap();
+        let cwd_pos = turn.find("[CWD]").unwrap();
+        let git_pos = turn.find("[GIT]").unwrap();
+        let dir_pos = turn.find("[DIR_SCOUT").unwrap();
+        let files_pos = turn.find("[FILES]").unwrap();
+        let hist_pos = turn.find("[HIST]").unwrap();
+        let match_pos = turn.find("[DIR_MATCHES]").unwrap();
+        let intent_pos = turn.find("[INTENT]").unwrap();
+
+        assert_eq!(home_pos, 0);
+        assert!(home_pos < cwd_pos);
+        assert!(cwd_pos < git_pos);
+        assert!(git_pos < dir_pos);
+        assert!(dir_pos < files_pos);
+        assert!(files_pos < hist_pos);
+        assert!(hist_pos < match_pos);
+        assert!(match_pos < intent_pos);
     }
 }

@@ -14,9 +14,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::budget::{BudgetLedger, CallSample};
-use crate::context::gather_context;
+use crate::context::{gather_context_with_config, DirScoutConfig};
 use crate::prompt::{
-    build_dynamic_user_turn_with_radar, GhostPrediction, RiskLevel, RollingHistory,
+    build_dynamic_user_turn_full, GhostPrediction, RiskLevel, RollingHistory,
 };
 use crate::safety::{
     apply_local_risk_guard, assess_command_risk, redact_secrets, validate_readonly_scout_probe,
@@ -531,6 +531,7 @@ pub async fn run_scout(
     ledger: &BudgetLedger,
     cwd: &Path,
     git_branch: Option<&str>,
+    scout_cfg: DirScoutConfig,
     tool_docs: &[ToolDoc],
     history: &mut RollingHistory,
     goal: &str,
@@ -542,7 +543,7 @@ pub async fn run_scout(
         anyhow::bail!("Usage: ?? <describe what you want to find or accomplish>");
     }
 
-    let radar = gather_context(cwd, clean_goal).await;
+    let radar = gather_context_with_config(cwd, clean_goal, scout_cfg).await;
     let started = Instant::now();
     let mut probe_log: Vec<(String, i32, String)> = Vec::new();
     let mut probes_ran: Vec<String> = Vec::new();
@@ -590,12 +591,15 @@ pub async fn run_scout(
             scout_decide_format()
         };
 
-        let user_turn = build_dynamic_user_turn_with_radar(
+        let user_turn = build_dynamic_user_turn_full(
             cwd,
             git_branch,
             &radar.files_entries,
             radar.project_summary.as_deref(),
             radar.sys_probes.as_deref(),
+            radar.dir_scout.as_deref(),
+            radar.home_scout.as_deref(),
+            radar.dir_matches.as_deref(),
             tool_docs,
             history,
             &intent_msg,
@@ -1101,6 +1105,7 @@ mod tests {
             &ledger,
             dir.path(),
             None,
+            DirScoutConfig::default(),
             &[],
             &mut hist,
             "find the report file here",
@@ -1145,6 +1150,7 @@ mod tests {
             &ledger,
             dir.path(),
             None,
+            DirScoutConfig::default(),
             &[],
             &mut hist,
             "clean directory",
@@ -1226,6 +1232,7 @@ mod tests {
             &ledger,
             dir.path(),
             None,
+            DirScoutConfig::default(),
             &[],
             &mut hist,
             "how many lines is demo.txt",
@@ -1314,6 +1321,7 @@ mod tests {
             &ledger,
             dir.path(),
             None,
+            DirScoutConfig::default(),
             &[],
             &mut hist,
             "so when we lazy unmount does that mean that we can unplug the drive now",

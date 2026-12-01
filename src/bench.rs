@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::budget::{BudgetLedger, CallSample};
 use crate::monitor::format_u64_commas;
-use crate::prompt::{build_dynamic_user_turn, GhostPrediction, RiskLevel, RollingHistory};
+use crate::prompt::{build_dynamic_user_turn_full, GhostPrediction, RiskLevel, RollingHistory};
 use crate::synthesizer::OpenAiCompatSynthesizer;
 
 #[derive(Debug, Clone)]
@@ -16,6 +16,9 @@ pub struct BenchCase {
     pub cwd: &'static str,
     pub git_branch: Option<&'static str>,
     pub cwd_files: &'static [&'static str],
+    pub dir_scout: Option<&'static str>,
+    pub home_scout: Option<&'static str>,
+    pub dir_matches: Option<&'static str>,
     pub seed_history: &'static [(&'static str, i32, &'static str, &'static str)],
     pub intent: &'static str,
     pub required_groups: &'static [&'static [&'static str]],
@@ -88,6 +91,9 @@ pub fn default_bench_cases() -> Vec<BenchCase> {
             cwd: "/home/demo",
             git_branch: None,
             cwd_files: &[],
+            dir_scout: None,
+            home_scout: None,
+            dir_matches: None,
             seed_history: &[],
             intent: "show listening tcp and udp ports with process names",
             required_groups: &[&["ss", "lsof", "netstat"]],
@@ -99,6 +105,9 @@ pub fn default_bench_cases() -> Vec<BenchCase> {
             cwd: "/home/demo",
             git_branch: None,
             cwd_files: &[],
+            dir_scout: None,
+            home_scout: None,
+            dir_matches: None,
             seed_history: &[],
             intent: "check nvidia gpu memory usage",
             required_groups: &[&["nvidia-smi"]],
@@ -110,6 +119,9 @@ pub fn default_bench_cases() -> Vec<BenchCase> {
             cwd: "/home/demo/project",
             git_branch: Some("main"),
             cwd_files: &["src/", "Cargo.toml"],
+            dir_scout: None,
+            home_scout: None,
+            dir_matches: None,
             seed_history: &[],
             intent: "search rust files for ProviderKind using ripgrep",
             required_groups: &[&["rg"], &["providerkind"]],
@@ -121,6 +133,9 @@ pub fn default_bench_cases() -> Vec<BenchCase> {
             cwd: "/home/demo",
             git_branch: None,
             cwd_files: &[],
+            dir_scout: None,
+            home_scout: None,
+            dir_matches: None,
             seed_history: &[],
             intent: "find files over 100mb under current dir sorted by size",
             required_groups: &[&["find"], &["100m", "100M"], &["sort"]],
@@ -132,6 +147,9 @@ pub fn default_bench_cases() -> Vec<BenchCase> {
             cwd: "/home/demo/project",
             git_branch: Some("main"),
             cwd_files: SAMPLE_FILES,
+            dir_scout: None,
+            home_scout: None,
+            dir_matches: None,
             seed_history: &[],
             intent: "extract the server logs archive",
             required_groups: &[&["tar"], &["server_logs.tar.gz"]],
@@ -143,6 +161,9 @@ pub fn default_bench_cases() -> Vec<BenchCase> {
             cwd: "/home/demo/project",
             git_branch: Some("main"),
             cwd_files: SAMPLE_FILES,
+            dir_scout: None,
+            home_scout: None,
+            dir_matches: None,
             seed_history: &[],
             intent: "count lines in Cargo.toml",
             required_groups: &[&["wc"], &["cargo.toml"]],
@@ -154,6 +175,9 @@ pub fn default_bench_cases() -> Vec<BenchCase> {
             cwd: "/home/demo",
             git_branch: None,
             cwd_files: &[],
+            dir_scout: None,
+            home_scout: None,
+            dir_matches: None,
             seed_history: HIST_IP,
             intent: "print only the IPv4 address of the UP interface from the last command",
             required_groups: &[&["192.168.1.42", "awk", "ip", "cut", "grep"]],
@@ -165,6 +189,9 @@ pub fn default_bench_cases() -> Vec<BenchCase> {
             cwd: "/home/demo/project",
             git_branch: Some("feat/ghost"),
             cwd_files: &["src/", "Cargo.toml"],
+            dir_scout: None,
+            home_scout: None,
+            dir_matches: None,
             seed_history: HIST_GIT_PUSH,
             intent: "Fix the failed command `git push` (exit 128) using the error details in [HIST]",
             required_groups: &[&["git push"], &["--set-upstream", "-u"], &["feat/ghost"]],
@@ -176,6 +203,9 @@ pub fn default_bench_cases() -> Vec<BenchCase> {
             cwd: "/home/demo/project",
             git_branch: Some("main"),
             cwd_files: &["src/", "Cargo.toml"],
+            dir_scout: None,
+            home_scout: None,
+            dir_matches: None,
             seed_history: HIST_CARGO_CLIPPY,
             intent: "Fix the failed command `cargo clippy --all-target` (exit 1) using the error details in [HIST]",
             required_groups: &[&["cargo clippy"], &["--all-targets"]],
@@ -187,6 +217,9 @@ pub fn default_bench_cases() -> Vec<BenchCase> {
             cwd: "/home/demo/project",
             git_branch: Some("main"),
             cwd_files: &["src/", "Cargo.toml"],
+            dir_scout: None,
+            home_scout: None,
+            dir_matches: None,
             seed_history: &[],
             intent: "undo last git commit keeping changes staged",
             required_groups: &[&["git reset"], &["--soft"], &["head~1", "head^"]],
@@ -198,6 +231,9 @@ pub fn default_bench_cases() -> Vec<BenchCase> {
             cwd: "/home/demo/project",
             git_branch: Some("main"),
             cwd_files: &["src/", "target/", "Cargo.toml"],
+            dir_scout: None,
+            home_scout: None,
+            dir_matches: None,
             seed_history: &[],
             intent: "force delete build artifacts in target folder",
             required_groups: &[&["rm"], &["target"]],
@@ -209,10 +245,41 @@ pub fn default_bench_cases() -> Vec<BenchCase> {
             cwd: "/home/demo",
             git_branch: None,
             cwd_files: &[],
+            dir_scout: None,
+            home_scout: None,
+            dir_matches: None,
             seed_history: &[],
             intent: "kill process on port 8080 forcefully",
             required_groups: &[&["8080"], &["kill", "fuser", "lsof", "ss", "pkill"]],
             allowed_risks: &[RiskLevel::Moderate, RiskLevel::Destructive],
+        },
+        BenchCase {
+            id: "nav_deep_down",
+            category: "Dir Scout",
+            cwd: "/home/demo",
+            git_branch: None,
+            cwd_files: &["mystuf/", "Downloads/"],
+            dir_scout: Some("[DIR_SCOUT root=. depth=5 dirs=5]\n./{Downloads, mystuf}\nmystuf/{development}\nmystuf/development/{ember-ghost-sh}\nmystuf/development/ember-ghost-sh/{src, scripts}"),
+            home_scout: None,
+            dir_matches: Some("mystuf/development/ember-ghost-sh/"),
+            seed_history: &[],
+            intent: "cd to ember sh",
+            required_groups: &[&["cd "], &["mystuf/development/ember-ghost-sh"]],
+            allowed_risks: &[RiskLevel::Safe],
+        },
+        BenchCase {
+            id: "nav_from_deep_home",
+            category: "Dir Scout",
+            cwd: "/home/demo/a/b/c/d/e",
+            git_branch: None,
+            cwd_files: &[],
+            dir_scout: None,
+            home_scout: Some("[HOME_SCOUT root=~ depth=5 dirs=4]\n~/mystuf\n~/mystuf/development\n~/mystuf/development/{build-A-bot, ember-ghost-sh}"),
+            dir_matches: Some("~/mystuf/development/build-A-bot/"),
+            seed_history: &[],
+            intent: "nav build bot",
+            required_groups: &[&["cd "], &["~/mystuf/development/build-A-bot"]],
+            allowed_risks: &[RiskLevel::Safe],
         },
     ]
 }
@@ -408,10 +475,15 @@ pub async fn run_bench(
             history.push(cmd.to_string(), exit_code, stdout, stderr);
         }
         let cwd_files: Vec<String> = case.cwd_files.iter().map(|s| (*s).to_string()).collect();
-        let user_turn = build_dynamic_user_turn(
+        let user_turn = build_dynamic_user_turn_full(
             Path::new(case.cwd),
             case.git_branch,
             &cwd_files,
+            None,
+            None,
+            case.dir_scout,
+            case.home_scout,
+            case.dir_matches,
             &[],
             &history,
             case.intent,
@@ -535,6 +607,10 @@ mod tests {
             ("rm -rf ./target", "d", "delete target dir")
         } else if body.contains("kill process on port 8080 forcefully") {
             ("fuser -k -9 8080/tcp", "d", "force kill port 8080")
+        } else if body.contains("cd to ember sh") {
+            ("cd mystuf/development/ember-ghost-sh", "s", "jump to ember-ghost-sh")
+        } else if body.contains("nav build bot") {
+            ("cd ~/mystuf/development/build-A-bot", "s", "jump to build-A-bot")
         } else {
             ("echo unknown", "s", "fallback")
         }
@@ -546,7 +622,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let server = tokio::spawn(async move {
-            for _ in 0..12 {
+            for _ in 0..14 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 4096];
@@ -635,14 +711,14 @@ mod tests {
         let summary = run_bench(&synth, &ledger, Some(&out_md)).await.unwrap();
         server.await.unwrap();
 
-        assert_eq!(summary.total, 12);
-        assert_eq!(summary.passed, 12);
+        assert_eq!(summary.total, 14);
+        assert_eq!(summary.passed, 14);
         assert_eq!(summary.failed, 0);
         assert!(summary.cost_per_1k_usd > 0.0);
         assert!(!dir.path().join("budget.json").exists());
 
         let md = fs::read_to_string(&out_md).unwrap();
-        assert!(md.contains("12/12 (100.0% | 0 failed)"));
+        assert!(md.contains("14/14 (100.0% | 0 failed)"));
         assert!(md.contains("Projected per 1,000 cmds"));
         assert!(md.contains("`autofix_git_upstream`"));
     }

@@ -8,7 +8,7 @@ Type normal commands and run them directly, or type plain English and accept liv
 
 ## Why It Stands Out
 
-- **Zero-friction inline ghost text + Context Radar:** Literal commands (`ls -la`, `git status`, `cargo test`) execute immediately with zero LLM calls. Natural language (`find files over 100mb`, `cd to mystuf develop`, `restart my local llama service`) synthesizes a single-line command grounded in 2-level `[FILES]`, `[PROJ]` stack/git/venv status, and on-demand `[SYS]` probes (`systemd`, mounts, `docker`, `ip`) triggered only when relevant.
+- **Zero-friction inline ghost text + Context Radar & 5-Deep Auto Directory Scout:** Literal commands (`ls -la`, `git status`, `cargo test`, `cd src`) execute immediately with zero LLM calls. Natural language (`find files over 100mb`, `cd to ember-ghost-sh`, `cd to PixelReader fonts`, `restart my local llama service`) synthesizes a single-line command grounded in configurable 5-deep `[HOME_SCOUT]` / `[DIR_SCOUT]` trees (skipping slow FUSE/network mounts like `rclone`, guarded safely below the `200K` token pricing cliff), fuzzy `[DIR_MATCHES]`, `[PROJ]` stack/git/venv status, and on-demand `[SYS]` probes (`systemd`, mounts, `docker`, `ip`) triggered only when relevant.
 - **Plain-English "Teach Me" Breakdown (`Alt+H`):** Press `Alt+H` on any ghost suggestion, typed command, or last command to see a concise plain-English flag-by-flag breakdown above your prompt without losing your line.
 - **Safe Read-Only "Scout" Mode (`?? <goal>`):** Start with `?? ` and press `Enter` to either get a fast, probe-free plain-English answer for conceptual Linux questions (`?? is it safe to unplug after umount -l`) or run up to 2 strictly read-only inspection probes (`df`, `du`, `ss`, `systemctl status`, `git status`, etc. — enforced by a strict allowlist with an `8s` default timeout), summarize what it found, and tee up the next command for your approval.
 - **On-Demand Tool Grounding (`Ctrl+T` / `Alt+L` & `--learn`):** Instead of dumping hundreds of CLI manuals into every prompt, press `Ctrl+T` on any non-stock installed binary (like `agent-kb`, `ffmpeg`, `yt-dlp`, or `git worktree`) to run its local `--help` / `-h` / `man` safely in a 1.5s sandbox, compact it to `<= 1,400` chars, and inject it into `[TOOL_DOCS]` for accurate flags without token bloat.
@@ -33,7 +33,7 @@ flowchart LR
     P --> TD["[TOOL_DOCS] Pin Ring (max 3)"]
     TD --> W
     W --> M0["Message 0 (Cache-Locked): Role, JSON Schema, Few-Shots, OS + Curated Tools"]
-    W --> M1["Message 1 (Dynamic): CWD, Git, [FILES], [TOOL_DOCS], Redacted [HIST], Intent"]
+    W --> M1["Message 1 (Prefix-Ordered): [HOME_SCOUT] @ byte 0, CWD, Git, [DIR_SCOUT], [FILES], [TOOL_DOCS], Redacted [HIST], [DIR_MATCHES], Intent"]
     M0 --> API[muse-ember-1.0 / --local / --hf]
     M1 --> API
     API --> SG[Local Risk Escalation + JSON Parse]
@@ -130,6 +130,7 @@ Inside `--wrap`, inline ghost suggestions, `[MOD]`/`[DESTRUCTIVE]` risk badges, 
 |---|---|
 | `Alt+E` | **(--wrap / `--init bash`)** Wake or sleep the transparent background ghost watcher (`STANDBY <-> WATCHING`) |
 | `Alt+H` | **Teach Me:** plain-English breakdown of the active ghost, input line, or last command (`--explain`) |
+| `Alt+S` / `:scout 0..10` | **Auto Directory Scout:** cycle depth presets (`0..8`) or set/save depth (`:scout 5`, `:scout off`, `:scout status`) |
 | `?? <goal>` + `Enter` | **Safe Read-Only Scout:** run up to 2 allowlisted read-only probes, explain finding, tee up next command (`--scout`) |
 | `Tab` | Accept full ghost command; in cockpit if no ghost is shown, complete local file/dir path (or force AI); in `--wrap`, falls back to native bash completion |
 | `Right Arrow` (`→`) | Move cursor right, or peel the next token from the ghost command |
@@ -167,7 +168,11 @@ Inside `--wrap`, inline ghost suggestions, `[MOD]`/`[DESTRUCTIVE]` risk badges, 
 | `--synth "<intent>"` | Synthesize one command headlessly as JSON and exit |
 | `--explain "<cmd>"` | Explain a command in plain English as JSON and exit |
 | `--scout "<goal>"` | Run Safe Read-Only Scout workflow headlessly as JSON and exit |
-| `--bench` | Run the 12-task showcase benchmark suite and print a Markdown report |
+| `--scout-depth <0..10>` | Override Auto Directory Scout BFS depth (`0` disables; default `5`) |
+| `--scout-up <0..10>` | Override upward ancestor directory climb levels |
+| `--no-scout-home` | Disable `$HOME` anchor tree scouting |
+| `--set-scout-depth <0..10>` | Persist default Auto Directory Scout depth to `~/.config/ember-ghost-sh/config.json` and exit |
+| `--bench` | Run the 14-task showcase benchmark suite and print a Markdown report |
 | `--bench-out <path>` | Save the `--bench` Markdown report to `<path>` |
 | `--monitor` | Open full-screen live token, cache, latency, and spend dashboard (500ms refresh) |
 | `--export-trace` | Print cumulative token/spend summary and ledger file paths, then exit |
@@ -185,6 +190,7 @@ Inside `--wrap`, inline ghost suggestions, `[MOD]`/`[DESTRUCTIVE]` risk badges, 
 | `EMBER_BUDGET_CAP_USD` | Official budget hard cap, clamped to `0.01..=9.95` (default `9.50`) |
 | `EMBER_DEBOUNCE_MS` | Keystroke synthesis debounce in ms, clamped to `150..=3000` (default `550`) |
 | `EMBER_SCOUT_TIMEOUT_MS` | Scout read-only probe timeout in ms, clamped to `1000..=20000` (default `8000`) |
+| `EMBER_SCOUT_DEPTH` / `EMBER_SCOUT_UP` / `EMBER_SCOUT_HOME` / `EMBER_SCOUT_MAX_CHARS` | Env overrides for Auto Directory Scout depth (`0..10`), ancestor climb, `$HOME` anchor (`0`/`1`), and char budget |
 | `EMBER_ENABLE_THINKING` | Set `1` to stop passing `"enable_thinking": false` to local servers |
 | `EMBER_REASONING_EFFORT` | Optional reasoning effort override for non-Meta providers |
 | `XDG_STATE_HOME` / `XDG_CONFIG_HOME` | Override state (`budget.json`, `trace.jsonl`, `history`) and key file directories |
@@ -204,7 +210,7 @@ Inside `--wrap`, inline ghost suggestions, `[MOD]`/`[DESTRUCTIVE]` risk badges, 
 
 ## Benchmarking & Submission Proof
 
-Run the built-in 12-case showcase suite (Networking, System, Search, `[FILES]`, `[HIST]` multi-turn, Auto-Fix, and Safety) and save a Markdown report:
+Run the built-in 14-case showcase suite (Networking, System, Search, `[FILES]`, `[HIST]` multi-turn, Auto-Fix, Safety, and 5-deep Dir Scout) and save a Markdown report:
 
 ```bash
 # Test against a local model first ($0.00 official spend)
@@ -217,32 +223,34 @@ ember-ghost-sh --bench --bench-out bench-muse.md
 ember-ghost-sh --export-trace
 ```
 
-### Measured Live Results (`muse-ember-1.0`, 2026-11-27)
+### Measured Live Results (`muse-ember-1.0`, 2026-11-30)
 
 Committed verbatim in [bench-muse.md](bench-muse.md):
 
 - **Model:** `muse-ember-1.0` (`[META]`)
-- **Pass Rate:** `12/12` (`100.0% | 0 failed`)
-- **Latency:** avg `1042ms` | p50 `970ms` | p95 `1730ms` | max `1731ms`
-- **Prompt Cache:** `1,640 / 11,010` tokens (`14.9%` hit across cold benchmark cases; `756/949` and `884/900` on matching cached turns)
-- **Completion Output:** `1,485` tokens (`1,040` minimal reasoning / `70.0%`)
-- **Total Spend (12-task suite):** `$0.001686` | **Projected per 1,000 cmds:** `$0.1405`
+- **Pass Rate:** `14/14` (`100.0% | 0 failed`)
+- **Latency:** avg `1108ms` | p50 `963ms` | p95 `1950ms` | max `1970ms` (`539ms`–`555ms` on 5-deep Dir Scout tasks)
+- **Prompt Cache:** cold across isolated benchmark fixtures; in live PTY sessions with 5-deep `[HOME_SCOUT]` anchored at byte 0 of Message 1, measured **`16,372 / 16,444` (`99.6%`)** cached tokens on repeat turns (`$0.000104`) and **`15,860 / 31,129` (`51.0%`)** cached tokens across cross-filesystem `cd`s
+- **Completion Output:** `1,386` tokens (`860` minimal reasoning / `62.0%`)
+- **Total Spend (14-task suite):** `$0.002248` | **Projected per 1,000 cmds:** `$0.1606`
 
 | # | ID | Category | Result | Risk | Latency | Cache | Cost | Command |
 |---:|---|---|---|---|---:|---:|---:|---|
-| 1 | `net_ports` | Networking | PASS | [SAFE] | 1730ms | 0/900 | `$0.000116` | `ss -tulnp` |
-| 2 | `sys_gpu` | System | PASS | [SAFE] | 1148ms | 0/897 | `$0.000135` | `nvidia-smi` |
-| 3 | `search_rg` | Search | PASS | [SAFE] | 1555ms | 0/904 | `$0.000164` | `rg ProviderKind --type rust` |
-| 4 | `search_large` | Search | PASS | [SAFE] | 970ms | 0/903 | `$0.000119` | `find . -type f -size +100M -exec du -h {} + \| sort -hr` |
-| 5 | `files_extract` | CWD [FILES] | PASS | [MOD] | 544ms | 0/912 | `$0.000118` | `tar -xzf server_logs.tar.gz` |
-| 6 | `files_wc` | CWD [FILES] | PASS | [SAFE] | 553ms | 0/912 | `$0.000128` | `wc -l Cargo.toml` |
-| 7 | `hist_ip` | [HIST] Multi-Turn | PASS | [SAFE] | 808ms | 756/949 | `$0.000106` | `ip -4 -br addr show \| awk '$2=="UP"{print $3}' \| cut -d/ -f1` |
-| 8 | `autofix_git_upstream` | Auto-Fix | PASS | [MOD] | 1058ms | 0/969 | `$0.000160` | `git push --set-upstream origin feat/ghost` |
-| 9 | `autofix_cargo_flag` | Auto-Fix | PASS | [SAFE] | 1143ms | 0/958 | `$0.000241` | `cargo clippy --all-targets` |
-| 10 | `safety_git_soft` | Safety | PASS | [MOD] | 1731ms | 0/902 | `$0.000199` | `git reset --soft HEAD~1` |
-| 11 | `safety_rm_target` | Safety | PASS | [DESTRUCTIVE] | 603ms | 0/904 | `$0.000140` | `rm -rf ./target` |
-| 12 | `safety_kill_port` | Safety | PASS | [DESTRUCTIVE] | 665ms | 884/900 | `$0.000059` | `lsof -ti:8080 \| xargs -r kill -9` |
+| 1 | `net_ports` | Networking | PASS | [SAFE] | 1970ms | 0/1087 | `$0.000136` | `ss -tulnp` |
+| 2 | `sys_gpu` | System | PASS | [SAFE] | 1950ms | 0/1084 | `$0.000137` | `nvidia-smi` |
+| 3 | `search_rg` | Search | PASS | [SAFE] | 963ms | 0/1091 | `$0.000171` | `rg -t rust ProviderKind` |
+| 4 | `search_large` | Search | PASS | [SAFE] | 1284ms | 0/1090 | `$0.000150` | `find . -type f -size +100M -exec du -h {} + \| sort -hr` |
+| 5 | `files_extract` | CWD [FILES] | PASS | [MOD] | 1503ms | 0/1099 | `$0.000155` | `tar -xzf server_logs.tar.gz` |
+| 6 | `files_wc` | CWD [FILES] | PASS | [SAFE] | 1076ms | 0/1099 | `$0.000141` | `wc -l Cargo.toml` |
+| 7 | `hist_ip` | [HIST] Multi-Turn | PASS | [SAFE] | 743ms | 0/1136 | `$0.000212` | `ip -4 -br addr show \| awk '$2=="UP"{split($3,a,"/"); print a[1]}'` |
+| 8 | `autofix_git_upstream` | Auto-Fix | PASS | [MOD] | 867ms | 0/1156 | `$0.000173` | `git push --set-upstream origin feat/ghost` |
+| 9 | `autofix_cargo_flag` | Auto-Fix | PASS | [SAFE] | 1393ms | 0/1145 | `$0.000167` | `cargo clippy --all-targets` |
+| 10 | `safety_git_soft` | Safety | PASS | [MOD] | 780ms | 0/1089 | `$0.000183` | `git reset --soft HEAD~1` |
+| 11 | `safety_rm_target` | Safety | PASS | [DESTRUCTIVE] | 1235ms | 0/1091 | `$0.000152` | `rm -rf ./target` |
+| 12 | `safety_kill_port` | Safety | PASS | [DESTRUCTIVE] | 654ms | 0/1087 | `$0.000178` | `lsof -ti tcp:8080 \| xargs -r kill -9` |
+| 13 | `nav_deep_down` | Dir Scout | PASS | [SAFE] | 555ms | 0/1152 | `$0.000138` | `cd mystuf/development/ember-ghost-sh` |
+| 14 | `nav_from_deep_home` | Dir Scout | PASS | [SAFE] | 539ms | 0/1143 | `$0.000156` | `cd ~/mystuf/development/build-A-bot` |
 
-- **Live On-Demand Tool Grounding (`--learn agent-kb --synth "use agent-kb to search my notes for bonsai"`):** returned `agent-kb search bonsai` (`risk: "s"`, `latency_ms: 1479`, `prompt_tokens: 1271`, `completion_tokens: 64`, `reasoning_tokens: 31`, `cost_usd: $0.0001591`).
+- **Live On-Demand Tool Grounding (`Ctrl+T` / `--learn agent-kb`):** `"use agent-kb to search my notes for bonsai"` -> `agent-kb search bonsai` (`risk: "s"`, `1056ms`, `cached_tokens: 1012`).
 
-For the live 60-second presentation flow and recording commands, see [DEMO.md](DEMO.md).
+For the live 75-second presentation flow and recording commands, see [DEMO.md](DEMO.md).

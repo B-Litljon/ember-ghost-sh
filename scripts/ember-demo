@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SELF_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$SELF_PATH")" && pwd)"
+WORKDIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+LOCAL_MODE=0
+RESET=0
+NO_ATTACH=0
+ARCHIVE_TELEMETRY=0
+
+usage() {
+    cat <<'EOF'
+ember-demo — launch a clean 120x36 tmux demo stage for ember-ghost-sh
+
+Usage:
+  ember-demo [options]
+
+Options:
+  --local              Run against local llama-server (isolated in budget-dev.json)
+  --reset              Kill any existing demo session and start a clean slate
+  --no-attach          Create/update the detached tmux session without attaching
+  --archive-telemetry  Archive official budget.json & trace.jsonl before launching
+  -h, --help           Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --local)
+            LOCAL_MODE=1
+            shift
+            ;;
+        --reset)
+            RESET=1
+            shift
+            ;;
+        --no-attach)
+            NO_ATTACH=1
+            shift
+            ;;
+        --archive-telemetry)
+            ARCHIVE_TELEMETRY=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ember-demo: unknown option '$1'" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+BIN="$HOME/.local/bin/ember-ghost-sh"
+if [[ ! -x "$BIN" ]]; then
+    BIN="$WORKDIR/target/release/ember-ghost-sh"
+fi
+if [[ ! -x "$BIN" ]]; then
+    echo "ember-demo: binary not found at $BIN (run cargo build --release)" >&2
+    exit 1
+fi
+
+if [[ "$LOCAL_MODE" -eq 1 ]]; then
+    SESSION="ember-demo-local"
+    INIT_FLAG="--local"
+    MON_ARGS=("$BIN" "--local" "--monitor")
+    BADGE="LOCAL"
+else
+    SESSION="ember-demo"
+    INIT_FLAG=""
+    MON_ARGS=("$BIN" "--monitor")
+    BADGE="META muse-ember-1.0"
+fi
+
+if [[ "$ARCHIVE_TELEMETRY" -eq 1 && "$LOCAL_MODE" -eq 0 ]]; then
+    STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/ember-ghost-sh"
+    ARCHIVE_DIR="$STATE_DIR/archive/pre-demo-$(date +%Y%m%d-%H%M%S)"
+    if [[ -f "$STATE_DIR/budget.json" || -f "$STATE_DIR/trace.jsonl" ]]; then
+        mkdir -p "$ARCHIVE_DIR"
+        chmod 700 "$STATE_DIR" "$ARCHIVE_DIR"
+        mv "$STATE_DIR/budget.json" "$ARCHIVE_DIR/budget.json" 2>/dev/null || true
+        mv "$STATE_DIR/trace.jsonl" "$ARCHIVE_DIR/trace.jsonl" 2>/dev/null || true
+        echo "Archived previous official telemetry to $ARCHIVE_DIR"
+    fi
+fi
+
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}/ember-ghost-sh"
+mkdir -p "$RUNTIME_DIR"
+chmod 700 "$RUNTIME_DIR"
+DEMO_RC="$RUNTIME_DIR/demo-${SESSION}.rc"
+
+INIT_CMD_STR=$(printf '%q --init bash' "$BIN")
+if [[ -n "$INIT_FLAG" ]]; then
+    INIT_CMD_STR=$(printf '%q %s --init bash' "$BIN" "$INIT_FLAG")
+fi
+
+(
+    umask 077
+    cat > "$DEMO_RC" <<EOF
+if [[ -f ~/.bashrc ]]; then
+    source ~/.bashrc
+fi
+
+export PROMPT_USERHOST="ember"
+export PROMPT_SEPARATOR=":"
+export PROMPT_DIRECTORY='\\W'
+export PROMPT_COLOR="32"
+export PROMPT_DIR_COLOR="34"
+export PROMPT_HIGHLIGHT="1"
+export bash_color_prompt_force=1
+export PS1='\\[\\e[1;32m\\]ember\\[\\e[0m\\]:\\[\\e[1;34m\\]\\W\\[\\e[0m\\]$ '
+export HISTFILE=/dev/null
+
+# Override ~/.bashrc Alt+E target cleanly so --local / official always matches this stage
+unset -f __ember_activate_wrap 2>/dev/null || true
+eval "\$($INIT_CMD_STR)"
+clear
+EOF
+)
+
+if [[ "$RESET" -eq 1 ]] && tmux has-session -t "$SESSION" 2>/dev/null; then
+    tmux kill-session -t "$SESSION"
+fi
+
+if ! tmux has-session -t "$SESSION" 2>/dev/null; then
+    TOP_CMD=$(printf 'env PROMPT_USERHOST=ember PROMPT_SEPARATOR=: PROMPT_DIRECTORY=%q PROMPT_COLOR=32 PROMPT_DIR_COLOR=34 PROMPT_HIGHLIGHT=1 bash_color_prompt_force=1 HISTFILE=/dev/null bash --rcfile %q -i' '\W' "$DEMO_RC")
+    MON_CMD=$(printf '%q ' "${MON_ARGS[@]}")
+
+    tmux new-session -d -s "$SESSION" -c "$WORKDIR" -x 120 -y 36 "$TOP_CMD"
+    tmux split-window -v -l 16 -t "$SESSION:0" -c "$WORKDIR" "$MON_CMD"
+    tmux set-option -t "$SESSION" mouse on
+    tmux set-option -t "$SESSION" status-style "bg=#161b22,fg=#8b949e"
+    tmux set-option -t "$SESSION" status-left "#[fg=#0d1117,bg=#3fb950,bold] $SESSION [$BADGE] #[default] "
+    tmux set-option -t "$SESSION" status-right "#[fg=#c9d1d9] Alt+E: wake • Alt+H: explain • ??: scout • ^T: tool • ^F: fix "
+    tmux set-option -t "$SESSION" pane-border-style "fg=#30363d"
+    tmux set-option -t "$SESSION" pane-active-border-style "fg=#3fb950"
+    tmux select-pane -t "$SESSION:0.0"
+fi
+
+if [[ "$NO_ATTACH" -eq 1 ]]; then
+    exit 0
+fi
+
+if [[ -n "${TMUX:-}" ]]; then
+    exec tmux switch-client -t "$SESSION"
+else
+    exec tmux attach-session -t "$SESSION"
+fi

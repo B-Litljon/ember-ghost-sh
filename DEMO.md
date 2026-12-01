@@ -1,117 +1,125 @@
-# ember-ghost-sh — 60-Second Hackathon Demo Script
+# ember-ghost-sh — 75-Second Hackathon Demo Guide
 
-A tight 5-scene walkthrough showing why `ember-ghost-sh` beats generic AI command wrappers: zero-friction inline UX, on-demand tool grounding without prompt bloat, one-key stderr auto-fix, deterministic safety guardrails, and transparent `muse-ember-1.0` cache/cost telemetry.
-
----
-
-## Pre-Demo Setup
-
-1. **Archive any scratch telemetry before recording** so `--export-trace` and `--monitor` reflect a clean official run:
-   ```bash
-   mkdir -p ~/.local/state/ember-ghost-sh/archive
-   mv ~/.local/state/ember-ghost-sh/budget.json ~/.local/state/ember-ghost-sh/archive/budget-pre-demo.json 2>/dev/null || true
-   mv ~/.local/state/ember-ghost-sh/trace.jsonl ~/.local/state/ember-ghost-sh/archive/trace-pre-demo.jsonl 2>/dev/null || true
-   ```
-2. **Recommended terminal size:** `120x34` (keeps both panes crisp and readable on video).
-3. **Launch the split shell + live monitor layout** (top pane: `ember-ghost-sh`, bottom pane: `--monitor`):
-   ```bash
-   ember-session
-   ```
-   *(Practice the full walkthrough once with `ember-session --local` first if testing offline.)*
+This guide opens a clean `120x36` camera stage where you start in **regular `bash`**, press **`Alt+E`** to wake `muse-ember-1.0` invisibly at your native prompt, and watch every token, cache hit, and safety decision tick live in `--monitor` below.
 
 ---
 
-## Scene-by-Scene Script (~60 Seconds)
-
-### Scene 1 — Natural Intent, Token Peeling & `[HIST]` Chaining (~12s)
-
-1. Type:
-   ```text
-   show my ipv4 addresses briefly
-   ```
-   - **Visual beat:** Ghost appears with `[SAFE]` badge (`ip -4 -br addr show`). Press **`Alt+H`** to flash the plain-English breakdown of `-4` and `-br` right above the prompt, then `Right Arrow` twice to peel tokens, `Tab`, and `Enter` to execute.
-2. Immediately type:
-   ```text
-   ?? which service or process is using port 8080
-   ```
-   - **Visual beat:** Prompt cache hit stays high while Scout safely runs read-only inspection, explains what it found in plain English, and queues the next command on your prompt for approval.
-   - **Voiceover:** *"Normal commands run straight through bash; English triggers inline ghost completions with prompt-cached context across turns."*
-
----
-
-### Scene 2 — On-Demand Tool Grounding (`Ctrl+T`) (~15s)
-
-1. Type a non-stock tool name or prompt using a custom local CLI (for example `agent-kb` or `ffmpeg`):
-   ```text
-   use agent-kb to search my notes for bonsai
-   ```
-2. Press `Ctrl+T` (or `Alt+L`).
-   - **Visual beat:** Cockpit probes `agent-kb --help` locally in `<1.5s`, pins `[Docs: agent-kb]` in the header bar, and immediately re-synthesizes using the exact real flags (`agent-kb query "bonsai" ...`).
-   - Press `Tab` -> `Enter` to run it (or `Alt+X` afterward to unpin).
-   - **Voiceover:** *"Instead of burning tokens stuffing every installed manpage into the prompt, one keypress inspects that exact tool's `--help` on demand and keeps your prompt lean."*
-
----
-
-### Scene 3 — One-Key Auto-Fix on Failure (`Ctrl+F`) (~12s)
-
-1. Intentionally run a broken command with a flag typo:
-   ```text
-   cargo clippy --all-target
-   ```
-   - **Visual beat:** Command fails `[exit 101]` with stderr hint; cockpit tip highlights `press ^F or Alt+F to fix`.
-2. Press `Ctrl+F`.
-   - **Visual beat:** Ghost suggests `cargo clippy --all-targets` on an empty prompt; press `Tab` -> `Enter` to watch it pass.
-   - **Voiceover:** *"When a command fails, Ctrl+F turns its stderr into an instant one-key fix."*
-
----
-
-### Scene 4 — Real Safety Engineering: Confirm Gate & Secret Scrubbing (~12s)
-
-1. Type and submit a destructive command:
-   ```text
-   rm -rf ./target
-   ```
-   - **Visual beat:** Header flips to red `! CONFIRM DESTRUCTIVE`; cockpit prompts `press 'y' to run, any other key to cancel`.
-   - Press `n` -> command cancels safely and returns to your input line intact (`Ctrl+U` to clear).
-2. Run a simulated secret dump:
-   ```text
-   echo MODEL_API_KEY=sk-proj-demo1234567890abcdef
-   ```
-   - **Visual beat:** Cockpit flashes `Scrubbed ... secret(s) from [HIST] context` so credentials never leak to the API or `0600` disk history.
-   - **Voiceover:** *"Local deterministic rules block accidental `rm -rf` or secret exfiltration even if a model gets the risk label wrong, and secrets are scrubbed before leaving your terminal."*
-
----
-
-### Scene 5 — Live Telemetry, `--bench` & `--export-trace` (~10s)
-
-1. Glance down at the live `--monitor` pane showing the `$9.50` fail-closed `Budget Cap` gauge, cache savings, reasoning token split, and latency per call.
-2. In a second terminal (or after `Ctrl+D`), show repeatable proof:
-   ```bash
-   ember-ghost-sh --bench --bench-out bench-muse.md
-   ember-ghost-sh --export-trace
-   ```
-
-### Optional Bonus Beat (~15s) — Daily-Driver Transparent Bash Mode (`--wrap`)
-
-Show that the exact same Rust engine runs invisibly inside a normal `bash` prompt without any TUI box:
+## 1. Quick Start Commands
 
 ```bash
-ember-ghost-sh --local --wrap
+# Free local rehearsal stage (uses local server in budget-dev.json; zero Meta spend)
+ember-demo --local --reset
+
+# Live hackathon take (uses Meta muse-ember-1.0; official budget.json)
+ember-demo --reset
+
+# Optional: archive previous official telemetry into ~/.local/state/ember-ghost-sh/archive/ right before your final take
+ember-demo --reset --archive-telemetry
 ```
 
-1. Run normal `bash` commands (`export DEMO_VAR=ok && echo "$DEMO_VAR"`).
-2. Press `Alt+E` to wake live background ghost watching, type `show open tcp ports`, press `Tab` -> `Enter`, then press `Alt+E` again to put it back to sleep.
+### Low-Pressure 2-Pass Recording Workflow (Spectacle + `ffmpeg`)
+
+Recording clean silent video first lets you focus on typing cleanly without rushing speech, then record your voiceover calmly afterward:
+
+1. **Pass 1 (Video only):** Open Konsole / GNOME Terminal, maximize or size cleanly around `ember-demo --reset`, and record the screen with **Spectacle** (`Record Rectangular Region` around the terminal window at ~`120x36` or larger).
+2. **Pass 2 (Voiceover):** Replay your clip, record narration on your mic as `voice.m4a` / `voice.wav`, and mux them cleanly:
+   ```bash
+   ffmpeg -i demo-screen.mp4 -i voice.m4a -c:v copy -c:a aac -shortest ember-ghost-sh-demo.mp4
+   ```
 
 ---
 
-## Recording Commands
+## 2. Camera Privacy Pre-Flight
 
-- **Terminal cast (asciinema):**
-  ```bash
-  asciinema rec -c "ember-session" ember-demo.cast
-  ```
-- **MP4/GIF (GNOME Screen Recorder / `agg`):**
-  ```bash
-  # Convert asciinema cast to crisp GIF if `agg` is installed
-  agg --cols 120 --rows 34 ember-demo.cast ember-demo.gif
-  ```
+- `ember-demo` automatically sets a clean `ember:ember-ghost-sh$` prompt (and `HISTFILE=/dev/null`) both before and after pressing `Alt+E`, so your local username, hostname, and `~/.bash_history` stay private.
+- Keep all commands inside `~/mystuf/development/ember-ghost-sh` (`src/`, `git`, `ss`, `cargo`) so personal home/storage folders do not scroll onto camera.
+- Avoid opening `~/.config/ember-ghost-sh/` or printing raw env secrets (even though secret scrubbing catches `KEY=VAL` strings automatically).
+
+---
+
+## 3. Scene-by-Scene Script (~75 Seconds)
+
+### Scene 1 — Invisible `Alt+E` Entry in Real Bash (~15s)
+
+1. Run one normal command in stock `bash`:
+   ```bash
+   export DEMO=live && pwd
+   ```
+2. Start typing natural language, then press **`Alt+E`** mid-thought:
+   ```text
+   show listening tcp ports
+   ```
+   *(Press `Alt+E` -> Ember wakes silently in place and suggests `ss -tulnp`.)*
+3. Press **`Right Arrow`** once to peel a token (optional), then **`Tab`** -> **`Enter`**.
+   - **Voiceover:** *"Most AI shells lock you inside a separate wrapper app. `ember-ghost-sh` sits quietly in regular bash until you tap `Alt+E`—preserving your exports, aliases, and subshells while feeding live project context to Meta `muse-ember-1.0`."*
+
+---
+
+### Scene 2 — Safe Read-Only Scout (`??`), Teach Me (`Alt+H`), and Conceptual Q&A (~20s)
+
+1. Ask Scout to inspect the workspace:
+   ```text
+   ?? how many lines is src/wrap.rs
+   ```
+   *(Press `Enter` -> watch `↳ [1/2] $ wc -l src/wrap.rs` run cleanly under the allowlist and print the real line count.)*
+2. Type a dense find command (or press `Alt+H` on any complex suggestion):
+   ```text
+   find . -maxdepth 2 -type f -size +10M
+   ```
+   *(Before hitting `Enter`, press **`Alt+H`** -> plain-English flag-by-flag card prints cleanly above your prompt while keeping the command on your line; press `Ctrl+U` to clear.)*
+3. Ask one quick conceptual Linux safety question:
+   ```text
+   ?? is it safe to unplug a usb drive after umount -l
+   ```
+   *(Press `Enter` -> Scout skips unnecessary probes (`0` probes) and answers in plain English.)*
+   - **Voiceover:** *"If you don't know which command you need, `??` runs strictly allowlisted read-only probes to investigate first, or answers conceptual Linux questions directly. And `Alt+H` breaks down any cryptic flags in plain English before you hit Enter."*
+
+---
+
+### Scene 3 — On-Demand Tool Grounding (`Ctrl+T`) & One-Key Repair (`Ctrl+F`) (~15s)
+
+1. Ground a subcommand without bloating every prompt:
+   ```text
+   use git worktree to list current worktrees
+   ```
+   *(Press **`Ctrl+T`** -> probes `git worktree --help` locally in `<1.5s`, pins `[tool: git worktree]`, synthesizes `git worktree list` -> `Tab` -> `Enter`.)*
+2. Trigger a realistic typo failure and auto-fix:
+   ```bash
+   cargo clippy --all-target
+   ```
+   *(Fails with stderr -> press **`Ctrl+F`** -> synthesizes `cargo clippy --all-targets` from real stderr -> `Tab` -> `Enter`.)*
+   - **Voiceover:** *"Instead of stuffing megabytes of manpages into every request, `Ctrl+T` scrapes just that tool's `--help` on demand. And `Ctrl+F` turns stderr into a one-key fix."*
+
+---
+
+### Scene 4 — Deterministic Safety Guardrails (~15s)
+
+1. Trigger the confirmation gate:
+   ```bash
+   rm -rf ./target
+   ```
+   *(Press `Enter` -> bottom overlay turns red: `! DESTRUCTIVE ... press 'y' to run, other key cancels`. Press **`n`** -> canceled safely and restored to your line; clear with `Ctrl+U`.)*
+2. Show automatic secret scrubbing:
+   ```bash
+   echo MODEL_API_KEY=sk-proj-demo1234567890abcdef
+   ```
+   *(Toast flashes `scrubbed ... secret(s)`—nothing unredacted hits `[HIST]`, `trace.jsonl`, or disk history.)*
+   - **Voiceover:** *"Even if a model mislabels risk, deterministic Rust rules upgrade destructive commands, demand an explicit `y`, and scrub credentials before telemetry or history ever see them."*
+
+---
+
+### Scene 5 — Live Telemetry, Prompt Caching & Closing Proof (~10s)
+
+1. Point to the bottom **`--monitor`** pane (or after `Ctrl+D`, show `--bench --bench-out bench-muse.md` and `--export-trace`).
+   - **Callout numbers (`bench-muse.md`):** **`14/14` (`100%`)** pass rate on `muse-ember-1.0`, **`963ms` median latency** (`539ms`–`555ms` on 5-deep Dir Scout navigation), up to **`99.6%` (`16,372 / 16,444`) prompt cache hits** (`15,860` tokens cached even across `cd`s), **`$0.002248` total** (`$0.1606` projected per 1,000 commands), and a persistent **`$9.50` fail-closed budget lock**.
+   - **Closing line:** *"A real Linux shell that helps you learn while staying fast, cheap, and safe—just `Alt+E` away."*
+
+---
+
+## 4. Clean Up After Filming
+
+```bash
+# Close the detached/rehearsal session cleanly when finished
+tmux kill-session -t ember-demo-local 2>/dev/null || true
+tmux kill-session -t ember-demo 2>/dev/null || true
+```

@@ -44,12 +44,16 @@ use crate::budget::{
     read_budget_readonly, BudgetLedger, CallSample, PersistedBudget, DEFAULT_HARD_CAP_USD,
     HACKATHON_BUDGET_USD,
 };
-use crate::context::{gather_context, invalidate_context_cache};
+use crate::context::{
+    cmd_may_mutate_dirs, gather_context_with_config, invalidate_context_cache,
+    invalidate_dir_scout_cache, load_persisted_scout_config, logical_current_dir,
+    next_scout_depth_preset, resolve_dir_scout_config, save_persisted_scout_config,
+    DirScoutConfig, PersistedScoutConfig, DEFAULT_SCOUT_DEPTH, MAX_SCOUT_DEPTH,
+};
 use crate::monitor::format_u64_commas;
 use crate::profiler::{current_git_branch, EnvProfile};
 use crate::prompt::{
-    build_dynamic_user_turn_with_radar, build_static_prefix, GhostPrediction, RiskLevel,
-    RollingHistory,
+    build_dynamic_user_turn_full, build_static_prefix, GhostPrediction, RiskLevel, RollingHistory,
 };
 use crate::safety::{assess_command_risk, is_env_assign, split_shell_segments};
 use crate::synthesizer::{
@@ -77,6 +81,10 @@ struct ParsedCli {
     oneshot_intent: Option<String>,
     explain_cmd: Option<String>,
     scout_goal: Option<String>,
+    scout_depth: Option<usize>,
+    scout_up: Option<usize>,
+    no_scout_home: bool,
+    set_scout_depth: Option<usize>,
     overrides: CliOverrides,
 }
 
@@ -162,6 +170,28 @@ fn parse_cli_args(args: impl Iterator<Item = String>) -> Result<ParsedCli> {
             "--scout" => {
                 parsed.scout_goal = Some(take_arg_value("--scout", inline, &mut iter)?);
             }
+            "--scout-depth" => {
+                let raw = take_arg_value("--scout-depth", inline, &mut iter)?;
+                let val: usize = raw
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("Invalid --scout-depth '{raw}' (expected 0..={MAX_SCOUT_DEPTH})"))?;
+                parsed.scout_depth = Some(val.min(MAX_SCOUT_DEPTH));
+            }
+            "--scout-up" => {
+                let raw = take_arg_value("--scout-up", inline, &mut iter)?;
+                let val: usize = raw
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("Invalid --scout-up '{raw}' (expected 0..={MAX_SCOUT_DEPTH})"))?;
+                parsed.scout_up = Some(val.min(MAX_SCOUT_DEPTH));
+            }
+            "--no-scout-home" => parsed.no_scout_home = true,
+            "--set-scout-depth" => {
+                let raw = take_arg_value("--set-scout-depth", inline, &mut iter)?;
+                let val: usize = raw
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("Invalid --set-scout-depth '{raw}' (expected 0..={MAX_SCOUT_DEPTH})"))?;
+                parsed.set_scout_depth = Some(val.min(MAX_SCOUT_DEPTH));
+            }
             other => bail!("Unknown argument '{other}'. Run with --help for usage."),
         }
     }
@@ -184,12 +214,16 @@ fn print_help() {
            --synth \"<intent>\"      Synthesize one command headlessly as JSON and exit\n\
            --explain \"<cmd>\"       Explain a command in plain English as JSON and exit\n\
            --scout \"<goal>\"        Run safe read-only Scout workflow headlessly as JSON and exit\n\
+           --scout-depth <N>       Auto directory scout search depth (0..=10, default 5; 0=off)\n\
+           --scout-up <N>          Auto directory scout ancestor climb range (0..=10, default=depth)\n\
+           --no-scout-home         Disable $HOME anchor directory scouting for navigation\n\
+           --set-scout-depth <N>   Save default auto-scout depth to config.json and exit\n\
            --learn <tool>          Pre-pin local --help/-h/man docs for <tool> (repeatable)\n\
            --auto-fix              Automatically synthesize a fix when a command exits non-zero (also ^F / Alt+F)\n\
            --wrap                  Run inside transparent real bash PTY wrapper (Alt+E toggles live ghost)\n\
            --watch                 Start --wrap with live ghost watching enabled immediately\n\
            --init <shell>          Print shell hotkey integration snippet (supported: bash)\n\
-           --bench                 Run 12-task showcase benchmark suite and print Markdown report\n\
+           --bench                 Run 14-task showcase benchmark suite and print Markdown report\n\
            --bench-out <path>      Save Markdown benchmark report to <path> when running --bench\n\
            --monitor               Open live full-screen token & budget usage monitor\n\
            --export-trace          Print cumulative token/spend summary and exit\n\
@@ -213,6 +247,7 @@ struct App {
     profile: EnvProfile,
     cwd: PathBuf,
     git_branch: Option<String>,
+    scout_cfg: DirScoutConfig,
     input: String,
     cursor: usize,
     seq: u64,
@@ -281,7 +316,7 @@ impl App {
         self.accepted_ghost_risk = None;
         self.allow_empty_input_ghost = false;
         let next_intent = if self.can_dispatch_ai() {
-            self.profile.should_synthesize(&self.input)
+            self.profile.should_synthesize_in(&self.input, &self.cwd)
         } else {
             None
         };
@@ -313,6 +348,7 @@ impl App {
                     immediate,
                     cwd: self.cwd.clone(),
                     git_branch: self.git_branch.clone(),
+                    scout_cfg: self.scout_cfg,
                     tool_docs: self.pinned_tools_vec(),
                     history: self.history.clone(),
                     intent,
@@ -353,6 +389,7 @@ impl App {
                 immediate: true,
                 cwd: self.cwd.clone(),
                 git_branch: self.git_branch.clone(),
+                scout_cfg: self.scout_cfg,
                 tool_docs: self.pinned_tools_vec(),
                 history: self.history.clone(),
                 intent,
@@ -393,6 +430,7 @@ impl App {
                 immediate: true,
                 cwd: self.cwd.clone(),
                 git_branch: self.git_branch.clone(),
+                scout_cfg: self.scout_cfg,
                 tool_docs: self.pinned_tools_vec(),
                 history: self.history.clone(),
                 intent,
@@ -507,6 +545,130 @@ pub(crate) fn build_autofix_intent(failed: &FailedCommand) -> String {
     )
 }
 
+fn persist_scout_cfg(cfg: DirScoutConfig) -> Result<PathBuf> {
+    let existing = load_persisted_scout_config().ok().flatten();
+    let persisted = PersistedScoutConfig {
+        dir_scout_depth: cfg.depth,
+        dir_scout_up: Some(cfg.up),
+        dir_scout_home: cfg.include_home,
+        dir_scout_max_chars: existing.and_then(|e| e.dir_scout_max_chars),
+    };
+    save_persisted_scout_config(&persisted)
+}
+
+pub(crate) fn cycle_scout_depth_and_save(cfg: &mut DirScoutConfig) -> String {
+    let next = next_scout_depth_preset(cfg.depth);
+    cfg.depth = next;
+    cfg.up = next;
+    invalidate_dir_scout_cache();
+    let home_lbl = if cfg.include_home { "on" } else { "off" };
+    match persist_scout_cfg(*cfg) {
+        Ok(_) if next == 0 => "scout OFF (Alt+S to re-enable) — saved".to_string(),
+        Ok(_) => format!("scout d{next} (up{next}, home={home_lbl}) — saved"),
+        Err(_) => format!("scout d{next} (up{next}, home={home_lbl})"),
+    }
+}
+
+pub(crate) fn apply_inline_scout_command(
+    line: &str,
+    cfg: &mut DirScoutConfig,
+) -> std::result::Result<String, String> {
+    apply_inline_scout_command_with(line, cfg, |c| persist_scout_cfg(c).is_ok())
+}
+
+fn apply_inline_scout_command_with(
+    line: &str,
+    cfg: &mut DirScoutConfig,
+    save_fn: impl FnOnce(DirScoutConfig) -> bool,
+) -> std::result::Result<String, String> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let usage = || {
+        format!(
+            "Usage: :scout [0..={MAX_SCOUT_DEPTH}|on|off] [up] | :scout home on|off"
+        )
+    };
+    if tokens.len() > 3 {
+        return Err(usage());
+    }
+    if tokens.len() == 1 || (tokens.len() == 2 && tokens[1].eq_ignore_ascii_case("status")) {
+        let est_tok = cfg.max_chars / 3;
+        let home_lbl = if cfg.include_home { "on" } else { "off" };
+        return Ok(format!(
+            "scout d{} (up{}, home={home_lbl}, ~{}k tok cap) | :scout <0..{MAX_SCOUT_DEPTH}>",
+            cfg.depth,
+            cfg.up,
+            est_tok / 1000
+        ));
+    }
+
+    if tokens.len() == 3 && tokens[1].eq_ignore_ascii_case("home") {
+        let val = match tokens[2].to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" | "yes" => true,
+            "off" | "0" | "false" | "no" => false,
+            _ => return Err("Usage: :scout home on|off".to_string()),
+        };
+        cfg.include_home = val;
+        invalidate_dir_scout_cache();
+        let home_lbl = if val { "on" } else { "off" };
+        let suffix = if save_fn(*cfg) { " — saved" } else { "" };
+        return Ok(format!(
+            "scout d{} (up{}, home={home_lbl}){suffix}",
+            cfg.depth, cfg.up
+        ));
+    }
+
+    if tokens.len() == 2 && tokens[1].eq_ignore_ascii_case("off") {
+        cfg.depth = 0;
+        cfg.up = 0;
+        invalidate_dir_scout_cache();
+        let suffix = if save_fn(*cfg) { " — saved" } else { "" };
+        return Ok(format!("scout OFF{suffix}"));
+    }
+
+    if tokens.len() == 2 && tokens[1].eq_ignore_ascii_case("on") {
+        if cfg.depth == 0 {
+            cfg.depth = DEFAULT_SCOUT_DEPTH;
+            cfg.up = DEFAULT_SCOUT_DEPTH;
+        }
+        invalidate_dir_scout_cache();
+        let home_lbl = if cfg.include_home { "on" } else { "off" };
+        let suffix = if save_fn(*cfg) { " — saved" } else { "" };
+        return Ok(format!(
+            "scout d{} (up{}, home={home_lbl}){suffix}",
+            cfg.depth, cfg.up
+        ));
+    }
+
+    let down: usize = tokens[1].parse().map_err(|_| usage())?;
+    if down > MAX_SCOUT_DEPTH {
+        return Err(format!("Scout depth must be 0..={MAX_SCOUT_DEPTH}"));
+    }
+    let up = if let Some(raw_up) = tokens.get(2) {
+        let parsed: usize = raw_up
+            .parse()
+            .map_err(|_| format!("Scout up must be 0..={MAX_SCOUT_DEPTH}"))?;
+        if parsed > MAX_SCOUT_DEPTH {
+            return Err(format!("Scout up must be 0..={MAX_SCOUT_DEPTH}"));
+        }
+        parsed
+    } else {
+        down
+    };
+
+    cfg.depth = down;
+    cfg.up = up;
+    invalidate_dir_scout_cache();
+    let home_lbl = if cfg.include_home { "on" } else { "off" };
+    let suffix = if save_fn(*cfg) { " — saved" } else { "" };
+    if down == 0 {
+        Ok(format!("scout OFF{suffix}"))
+    } else {
+        Ok(format!(
+            "scout d{down} (up{up}, home={home_lbl}){suffix}"
+        ))
+    }
+}
+
 pub(crate) static RAW_TTY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_ONCE: Once = Once::new();
 
@@ -588,11 +750,54 @@ async fn main() -> Result<()> {
                 "Do not pass --api-key with --init; store keys in ~/.config/ember-ghost-sh/meta_api_key or environment variables"
             );
         }
-        wrap::print_init_script(shell, &cli.overrides, cli.auto_fix, &cli.learn_tools)?;
+        wrap::print_init_script(
+            shell,
+            &cli.overrides,
+            cli.auto_fix,
+            &cli.learn_tools,
+            cli.scout_depth,
+            cli.scout_up,
+            cli.no_scout_home,
+        )?;
+        return Ok(());
+    }
+
+    if let Some(depth) = cli.set_scout_depth {
+        let clamped = depth.min(MAX_SCOUT_DEPTH);
+        let existing = load_persisted_scout_config().ok().flatten();
+        let persisted = PersistedScoutConfig {
+            dir_scout_depth: clamped,
+            dir_scout_up: Some(cli.scout_up.unwrap_or(clamped).min(MAX_SCOUT_DEPTH)),
+            dir_scout_home: existing.as_ref().map_or(!cli.no_scout_home, |e| {
+                if cli.no_scout_home {
+                    false
+                } else {
+                    e.dir_scout_home
+                }
+            }),
+            dir_scout_max_chars: existing.and_then(|e| e.dir_scout_max_chars),
+        };
+        let path = save_persisted_scout_config(&persisted)?;
+        println!(
+            "Saved auto-scout config to {}: depth={}, up={}, home={}",
+            path.display(),
+            persisted.dir_scout_depth,
+            persisted.dir_scout_up.unwrap_or(persisted.dir_scout_depth),
+            persisted.dir_scout_home
+        );
         return Ok(());
     }
 
     let mut cfg = BackendConfig::from_cli_and_env(&cli.overrides)?;
+    let (scout_cfg, scout_warn) = resolve_dir_scout_config(
+        cli.scout_depth,
+        cli.scout_up,
+        cli.no_scout_home,
+        cfg.provider,
+    );
+    if let Some(ref w) = scout_warn {
+        eprintln!("Warning: {w}");
+    }
 
     if cli.export_trace {
         let (ledger, state) = BudgetLedger::open_for_mode(cfg.provider.is_hackathon_muse())?;
@@ -645,17 +850,20 @@ async fn main() -> Result<()> {
             BudgetLedger::open_for_mode(synthesizer.provider_kind().is_hackathon_muse())?;
         ledger.check_allowance()?;
 
-        let cwd = env::current_dir()?;
+        let cwd = logical_current_dir()?;
         let git_branch = current_git_branch(&cwd);
-        let radar = gather_context(&cwd, &intent).await;
+        let radar = gather_context_with_config(&cwd, &intent, scout_cfg).await;
         let pinned_slice: Vec<ToolDoc> = initial_docs.iter().cloned().collect();
         let history = RollingHistory::default();
-        let user_turn = build_dynamic_user_turn_with_radar(
+        let user_turn = build_dynamic_user_turn_full(
             &cwd,
             git_branch.as_deref(),
             &radar.files_entries,
             radar.project_summary.as_deref(),
             radar.sys_probes.as_deref(),
+            radar.dir_scout.as_deref(),
+            radar.home_scout.as_deref(),
+            radar.dir_matches.as_deref(),
             &pinned_slice,
             &history,
             &intent,
@@ -722,7 +930,7 @@ async fn main() -> Result<()> {
         let synthesizer = OpenAiCompatSynthesizer::new(cfg, static_prefix)?;
         let (ledger, _) =
             BudgetLedger::open_for_mode(synthesizer.provider_kind().is_hackathon_muse())?;
-        let cwd = env::current_dir()?;
+        let cwd = logical_current_dir()?;
         let git_branch = current_git_branch(&cwd);
         let pinned_slice: Vec<ToolDoc> = initial_docs.iter().cloned().collect();
         let mut history = RollingHistory::default();
@@ -732,6 +940,7 @@ async fn main() -> Result<()> {
             &ledger,
             &cwd,
             git_branch.as_deref(),
+            scout_cfg,
             &pinned_slice,
             &mut history,
             &goal,
@@ -773,6 +982,7 @@ async fn main() -> Result<()> {
             cfg,
             profile,
             static_prefix,
+            scout_cfg,
             initial_docs,
             initial_cache,
             cli.watch,
@@ -818,7 +1028,7 @@ async fn main() -> Result<()> {
             ),
         };
 
-    let cwd = env::current_dir()?;
+    let cwd = logical_current_dir()?;
     let git_branch = current_git_branch(&cwd);
     let history_path = budget::history_file_path().ok();
     let cmd_history = history_path
@@ -830,6 +1040,7 @@ async fn main() -> Result<()> {
         profile,
         cwd,
         git_branch,
+        scout_cfg,
         input: String::new(),
         cursor: 0,
         seq: 0,
@@ -1115,6 +1326,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
             app.pinned_tools.clear();
             app.status_note = Some(("Cleared pinned tool docs".to_string(), false));
         }
+        KeyCode::Char('s') | KeyCode::Char('S') if alt => {
+            let msg = cycle_scout_depth_and_save(&mut app.scout_cfg);
+            app.status_note = Some((msg, false));
+        }
         KeyCode::Esc => {
             app.cancel_inflight();
             app.ghost = None;
@@ -1249,6 +1464,21 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
                 app.history_draft = None;
                 app.push_cmd_history(line);
                 return KeyAction::ClearScreen;
+            }
+
+            if line == ":scout" || line.starts_with(":scout ") {
+                app.cancel_inflight();
+                app.ghost = None;
+                app.peeling_tokens = false;
+                app.input.clear();
+                app.cursor = 0;
+                app.history_idx = None;
+                app.history_draft = None;
+                match apply_inline_scout_command(&line, &mut app.scout_cfg) {
+                    Ok(msg) => app.status_note = Some((msg, false)),
+                    Err(msg) => app.status_note = Some((msg, true)),
+                }
+                return KeyAction::Continue;
             }
 
             if let Some(rest) = line.strip_prefix("??") {
@@ -1536,6 +1766,9 @@ async fn execute_interactive(
         .await?;
 
     read_and_update_pwd(app, &pwd_file);
+    if cmd_may_mutate_dirs(cmd_line) {
+        invalidate_dir_scout_cache();
+    }
     let exit_code = exit_status_code(&status);
     println!("  [exit {exit_code}]");
     let _ = io::stdout().flush();
@@ -1793,6 +2026,9 @@ async fn execute_streaming(
     };
 
     read_and_update_pwd(app, &pwd_file);
+    if cmd_may_mutate_dirs(cmd_line) {
+        invalidate_dir_scout_cache();
+    }
     let exit_code = exit_status_code(&status);
     let elapsed_ms = started.elapsed().as_millis();
     let timing_suffix = if elapsed_ms >= 1000 {
@@ -2000,6 +2236,7 @@ async fn handle_scout_action(
             &ledger,
             &app.cwd,
             app.git_branch.as_deref(),
+            app.scout_cfg,
             &pinned,
             &mut scout_history,
             goal,
@@ -2150,6 +2387,15 @@ fn render_cockpit(frame: &mut Frame, app: &App) {
     }
     header_spans.push(Span::raw(" "));
     header_spans.push(synth_state);
+    let scout_badge = if app.scout_cfg.depth == 0 {
+        " [Scout: off]".to_string()
+    } else {
+        format!(" [Scout: d{}]", app.scout_cfg.depth)
+    };
+    header_spans.push(Span::styled(
+        scout_badge,
+        Style::default().fg(Color::DarkGray),
+    ));
     if !app.pinned_tools.is_empty() {
         let names: Vec<&str> = app.pinned_tools.iter().map(|d| d.key.as_str()).collect();
         header_spans.push(Span::styled(
@@ -2889,6 +3135,7 @@ mod tests {
             },
             cwd: PathBuf::from("/tmp"),
             git_branch: None,
+            scout_cfg: DirScoutConfig::default(),
             input: String::new(),
             cursor: 0,
             seq: 0,
@@ -2993,6 +3240,7 @@ mod tests {
             },
             cwd: PathBuf::from("/tmp"),
             git_branch: None,
+            scout_cfg: DirScoutConfig::default(),
             input: "capture packets".into(),
             cursor: 15,
             seq: 1,
@@ -3148,6 +3396,7 @@ mod tests {
             },
             cwd: PathBuf::from("/tmp"),
             git_branch: None,
+            scout_cfg: DirScoutConfig::default(),
             input: String::new(),
             cursor: 0,
             seq: 0,
@@ -3424,5 +3673,50 @@ mod tests {
             handle_key(&mut app, KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT)),
             KeyAction::ExplainCommand
         ));
+    }
+
+    #[test]
+    fn parses_scout_cli_flags_and_handles_inline_scout_commands() {
+        let cli = parse_cli_args(
+            [
+                "--scout-depth",
+                "7",
+                "--scout-up=4",
+                "--no-scout-home",
+                "--set-scout-depth",
+                "3",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(cli.scout_depth, Some(7));
+        assert_eq!(cli.scout_up, Some(4));
+        assert!(cli.no_scout_home);
+        assert_eq!(cli.set_scout_depth, Some(3));
+
+        let mut cfg = DirScoutConfig::default();
+        let st = apply_inline_scout_command_with(":scout", &mut cfg, |_| true).unwrap();
+        assert!(st.contains("scout d5 (up5, home=on"), "status: {st}");
+
+        let set2 = apply_inline_scout_command_with(":scout 2 6", &mut cfg, |_| true).unwrap();
+        assert_eq!(cfg.depth, 2);
+        assert_eq!(cfg.up, 6);
+        assert!(set2.contains("scout d2 (up6"), "set2: {set2}");
+
+        let home_off = apply_inline_scout_command_with(":scout home off", &mut cfg, |_| true).unwrap();
+        assert!(!cfg.include_home);
+        assert!(home_off.contains("home=off"), "home_off: {home_off}");
+
+        let off = apply_inline_scout_command_with(":scout off", &mut cfg, |_| true).unwrap();
+        assert_eq!(cfg.depth, 0);
+        assert!(off.contains("OFF"), "off: {off}");
+
+        let on = apply_inline_scout_command_with(":scout on", &mut cfg, |_| true).unwrap();
+        assert_eq!(cfg.depth, DEFAULT_SCOUT_DEPTH);
+        assert!(on.contains("d5"), "on: {on}");
+
+        assert!(apply_inline_scout_command_with(":scout 2 3 4", &mut cfg, |_| true).is_err());
+        assert!(apply_inline_scout_command_with(":scout 99", &mut cfg, |_| true).is_err());
     }
 }

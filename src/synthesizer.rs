@@ -12,10 +12,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::budget::{compute_call_cost_usd, BudgetLedger, CallSample, PersistedBudget};
 use crate::prompt::{
-    build_dynamic_user_turn_with_radar, ghost_response_format, GhostPrediction, RollingHistory,
+    build_dynamic_user_turn_full, ghost_response_format, GhostPrediction, RollingHistory,
 };
 
-const MAX_SAFE_PROMPT_TOKENS_EST: usize = 16_000;
+pub fn max_safe_prompt_tokens_est(provider: ProviderKind) -> usize {
+    match provider {
+        ProviderKind::MetaMuse | ProviderKind::OpenAiCompat => 185_000,
+        ProviderKind::HuggingFace => 48_000,
+        ProviderKind::Local => 24_000,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -553,12 +559,13 @@ impl OpenAiCompatSynthesizer {
         }
 
         let max_tokens = max_tokens_override.unwrap_or(self.cfg.max_tokens);
-        let approx_tokens = (instruction.len() + user_turn.len()) / 4;
-        if approx_tokens > MAX_SAFE_PROMPT_TOKENS_EST {
+        let approx_tokens = (instruction.len() + user_turn.len()) / 3;
+        let safe_limit = max_safe_prompt_tokens_est(self.cfg.provider);
+        if approx_tokens > safe_limit {
             bail!(
                 "Context guardrail tripped (~{} est tokens exceeds {} limit)",
                 approx_tokens,
-                MAX_SAFE_PROMPT_TOKENS_EST
+                safe_limit
             );
         }
 
@@ -665,6 +672,7 @@ pub struct DebounceJob {
     pub immediate: bool,
     pub cwd: PathBuf,
     pub git_branch: Option<String>,
+    pub scout_cfg: crate::context::DirScoutConfig,
     pub tool_docs: Vec<crate::tools::ToolDoc>,
     pub history: RollingHistory,
     pub intent: String,
@@ -744,13 +752,21 @@ pub fn spawn_debounce_worker(
 
                     let _ = tx.send(SynthEvent::Started { seq: job.seq });
 
-                    let radar = crate::context::gather_context(&job.cwd, &job.intent).await;
-                    let user_turn = build_dynamic_user_turn_with_radar(
+                    let radar = crate::context::gather_context_with_config(
+                        &job.cwd,
+                        &job.intent,
+                        job.scout_cfg,
+                    )
+                    .await;
+                    let user_turn = build_dynamic_user_turn_full(
                         &job.cwd,
                         job.git_branch.as_deref(),
                         &radar.files_entries,
                         radar.project_summary.as_deref(),
                         radar.sys_probes.as_deref(),
+                        radar.dir_scout.as_deref(),
+                        radar.home_scout.as_deref(),
+                        radar.dir_matches.as_deref(),
                         &job.tool_docs,
                         &job.history,
                         &job.intent,
@@ -1021,5 +1037,77 @@ mod tests {
         )
         .unwrap();
         assert_eq!(high_clamp.debounce_ms, 3000);
+    }
+
+    #[tokio::test]
+    async fn provider_context_guardrail_respects_200k_cliff_and_local_cap() {
+        assert_eq!(max_safe_prompt_tokens_est(ProviderKind::MetaMuse), 185_000);
+        assert_eq!(max_safe_prompt_tokens_est(ProviderKind::HuggingFace), 48_000);
+        assert_eq!(max_safe_prompt_tokens_est(ProviderKind::Local), 24_000);
+
+        let local_cfg = BackendConfig {
+            provider: ProviderKind::Local,
+            endpoint: "http://127.0.0.1:1/v1/chat/completions".into(),
+            api_key: None,
+            auth_optional: true,
+            model: "local-test".into(),
+            auto_discover_local_model: false,
+            instruction_role: "system",
+            reasoning_effort: None,
+            disable_thinking_kwarg: false,
+            response_format_fallback: true,
+            zero_cost: true,
+            max_tokens: 128,
+            timeout_secs: 1,
+            debounce_ms: 550,
+        };
+        let local_synth = OpenAiCompatSynthesizer::new(local_cfg, "SYS".into()).unwrap();
+        let cancel = CancellationToken::new();
+        // ~25,000 est tokens (> 24,000 Local limit) must trip before HTTP.
+        let over_local = "x".repeat(75_003);
+        let err_local = local_synth
+            .complete_json("SYS", &over_local, ghost_response_format(), None, &cancel)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_local.contains("Context guardrail tripped"), "got: {err_local}");
+        assert!(err_local.contains("24000"), "got: {err_local}");
+
+        let meta_cfg = BackendConfig {
+            provider: ProviderKind::MetaMuse,
+            endpoint: "http://127.0.0.1:1/v1/chat/completions".into(),
+            api_key: Some("fake-key".into()),
+            auth_optional: false,
+            model: "muse-ember-1.0".into(),
+            auto_discover_local_model: false,
+            instruction_role: "developer",
+            reasoning_effort: Some("minimal".into()),
+            disable_thinking_kwarg: false,
+            response_format_fallback: false,
+            zero_cost: false,
+            max_tokens: 256,
+            timeout_secs: 1,
+            debounce_ms: 550,
+        };
+        let meta_synth = OpenAiCompatSynthesizer::new(meta_cfg, "SYS".into()).unwrap();
+
+        // ~100,000 est tokens (< 185,000 MetaMuse limit) must NOT trip the guardrail (fails on dead port instead).
+        let ok_meta = "x".repeat(300_000);
+        let err_ok = meta_synth
+            .complete_json("SYS", &ok_meta, ghost_response_format(), None, &cancel)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err_ok.contains("Context guardrail tripped"), "got: {err_ok}");
+
+        // ~186,000 est tokens (> 185,000 MetaMuse limit) MUST trip the guardrail.
+        let over_meta = "x".repeat(560_000);
+        let err_over = meta_synth
+            .complete_json("SYS", &over_meta, ghost_response_format(), None, &cancel)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_over.contains("Context guardrail tripped"), "got: {err_over}");
+        assert!(err_over.contains("185000"), "got: {err_over}");
     }
 }
