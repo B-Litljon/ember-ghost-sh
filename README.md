@@ -283,5 +283,3 @@ Committed verbatim in [bench-muse.md](bench-muse.md):
 | 14 | `nav_from_deep_home` | Dir Scout | PASS | [SAFE] | 539ms | 0/1143 | `$0.000156` | `cd ~/mystuf/development/build-A-bot` |
 
 - **Live On-Demand Tool Grounding (`Ctrl+T` / `--learn agent-kb`):** `"use agent-kb to search my notes for bonsai"` -> `agent-kb search bonsai` (`risk: "s"`, `1056ms`, `cached_tokens: 1012`).
-
-For the live 75-second presentation flow and recording commands, see [DEMO.md](DEMO.md).
