@@ -5,7 +5,6 @@ SELF_PATH="$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || realpath "${BASH_
 SCRIPT_DIR="$(cd -- "$(dirname -- "$SELF_PATH")" && pwd)"
 REPO_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
-DEFAULT_IMAGE="ghcr.io/b-litljon/ember-ghost-sh:latest"
 LOCAL_IMAGE="ember-ghost-sh:local"
 STATE_VOLUME="ember-ghost-state"
 
@@ -83,23 +82,18 @@ IMAGE=""
 if [[ -n "$CUSTOM_IMAGE" ]]; then
     IMAGE="$CUSTOM_IMAGE"
 elif [[ "$FORCE_BUILD" -eq 1 ]]; then
+    echo "Building $LOCAL_IMAGE from Dockerfile..." >&2
     docker build -t "$LOCAL_IMAGE" "$REPO_DIR"
     IMAGE="$LOCAL_IMAGE"
 elif docker image inspect "$LOCAL_IMAGE" >/dev/null 2>&1; then
     IMAGE="$LOCAL_IMAGE"
-elif docker image inspect "$DEFAULT_IMAGE" >/dev/null 2>&1; then
-    IMAGE="$DEFAULT_IMAGE"
+elif [[ -f "$REPO_DIR/Dockerfile" ]]; then
+    echo "Building $LOCAL_IMAGE from Dockerfile (one-time build)..." >&2
+    docker build -t "$LOCAL_IMAGE" "$REPO_DIR"
+    IMAGE="$LOCAL_IMAGE"
 else
-    if docker pull "$DEFAULT_IMAGE" >/dev/null 2>&1; then
-        IMAGE="$DEFAULT_IMAGE"
-    elif [[ -f "$REPO_DIR/Dockerfile" ]]; then
-        echo "Could not pull $DEFAULT_IMAGE; building $LOCAL_IMAGE locally..." >&2
-        docker build -t "$LOCAL_IMAGE" "$REPO_DIR"
-        IMAGE="$LOCAL_IMAGE"
-    else
-        echo "ember-docker.sh: could not pull $DEFAULT_IMAGE and no local Dockerfile found." >&2
-        exit 1
-    fi
+    echo "ember-docker.sh: local image '$LOCAL_IMAGE' not found and no Dockerfile present (pass --image <ref>)." >&2
+    exit 1
 fi
 
 DOCKER_ARGS=(run --rm)

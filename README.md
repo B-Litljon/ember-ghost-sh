@@ -49,7 +49,7 @@ flowchart LR
 
 ## Quickstart: Run Anywhere with Docker (Linux, macOS, Windows)
 
-Want to test `ember-ghost-sh` without installing Rust (`rustc >= 1.88.0`) or Linux system packages? Pull the prebuilt multi-arch (`linux/amd64` + `linux/arm64`) image from GitHub Container Registry or build from the repo's [Dockerfile](Dockerfile).
+Want to run `ember-ghost-sh` without installing Rust (`rustc >= 1.88.0`) or Linux system packages on your host? Build and launch directly from the repo's multi-stage [Dockerfile](Dockerfile) (`linux/amd64` and `linux/arm64`) — first run compiles once inside Docker (~1 min) and every subsequent run starts instantly from local Docker cache.
 
 > [!IMPORTANT]
 > **Container Differences & Non-Linux Limitations (Read Before Running)**
@@ -63,25 +63,7 @@ Want to test `ember-ghost-sh` without installing Rust (`rustc >= 1.88.0`) or Lin
 
 ### Linux / macOS / Windows Git Bash (Docker)
 
-**One-liner (zero repo clone required):**
-
-```bash
-# Default 7-row TUI cockpit (mounts your Home folder at /home/ember; state persists in ember-ghost-state volume)
-docker run --rm -it \
-  -e META_API_KEY="YOUR_META_API_KEY" \
-  -v "$HOME:/home/ember" \
-  -v ember-ghost-state:/ember-state \
-  --add-host=host.docker.internal:host-gateway \
-  ghcr.io/b-litljon/ember-ghost-sh:latest
-
-# Or start directly in transparent Alt+E bash mode (--watch) or split tmux + --monitor (stage):
-#   ... ghcr.io/b-litljon/ember-ghost-sh:latest --watch
-#   ... ghcr.io/b-litljon/ember-ghost-sh:latest stage
-```
-
-*(On Linux hosts, add `--user "$(id -u):$(id -g)"` so any files created inside your mounted `$HOME` keep your host UID/GID ownership — the helper script below handles this automatically.)*
-
-**Using the repo launcher script (`scripts/ember-docker.sh`):**
+**Recommended: launcher script (`scripts/ember-docker.sh`) — auto-builds once, mounts `$HOME`, matches Linux UID/GID:**
 
 ```bash
 git clone https://github.com/B-Litljon/ember-ghost-sh.git
@@ -93,31 +75,31 @@ export META_API_KEY="YOUR_META_API_KEY"
 ./scripts/ember-docker.sh stage        # Split tmux shell + live --monitor dashboard
 ./scripts/ember-docker.sh --workdir-only --watch  # Mount only $PWD instead of full $HOME
 
-# Build locally from Dockerfile instead of pulling from GHCR:
+# Force a fresh rebuild after pulling code updates:
 ./scripts/ember-docker.sh --build --watch
 
 # Connect to a local Ollama / llama.cpp server running on your host machine:
 ./scripts/ember-docker.sh --local --api-url http://host.docker.internal:11434 --watch
 ```
 
+**Or direct `docker build` + `docker run` without the wrapper script:**
+
+```bash
+docker build -t ember-ghost-sh:local .
+docker run --rm -it \
+  -e META_API_KEY="YOUR_META_API_KEY" \
+  -v "$HOME:/home/ember" \
+  -v ember-ghost-state:/ember-state \
+  --add-host=host.docker.internal:host-gateway \
+  ember-ghost-sh:local --watch
+```
+
+*(On Linux hosts, add `--user "$(id -u):$(id -g)"` so files created inside your mounted `$HOME` keep your host UID/GID ownership — `scripts/ember-docker.sh` does this automatically.)*
+
 ### Windows PowerShell (Docker Desktop)
 
 1. Install [Docker Desktop for Windows](https://www.docker.com/products/docker-desktop/) and ensure it is running (WSL2 backend enabled).
-2. Open **Windows Terminal (PowerShell)** and run:
-
-```powershell
-$env:META_API_KEY = "YOUR_META_API_KEY"
-
-# One-liner (mounts C:\Users\<You> to /home/ember inside the Linux container):
-docker run --rm -it `
-  -e META_API_KEY `
-  -v "${HOME}:/home/ember" `
-  -v ember-ghost-state:/ember-state `
-  --add-host=host.docker.internal:host-gateway `
-  ghcr.io/b-litljon/ember-ghost-sh:latest --watch
-```
-
-Or clone the repo and use the PowerShell helper (`scripts/ember-docker.ps1`):
+2. Open **Windows Terminal (PowerShell)**, clone the repo, and run `scripts/ember-docker.ps1` (auto-builds once, mounts `C:\Users\<You>` to `/home/ember`):
 
 ```powershell
 git clone https://github.com/B-Litljon/ember-ghost-sh.git
@@ -128,7 +110,20 @@ $env:META_API_KEY = "YOUR_META_API_KEY"
 .\scripts\ember-docker.ps1 --watch           # Real bash with Alt+E live ghost watching
 .\scripts\ember-docker.ps1 stage             # Split tmux shell + live --monitor dashboard
 .\scripts\ember-docker.ps1 -WorkdirOnly --watch
-.\scripts\ember-docker.ps1 -Build --watch    # Build locally from Dockerfile
+.\scripts\ember-docker.ps1 -Build --watch    # Force rebuild after pulling updates
+```
+
+**Or direct `docker build` + `docker run` in PowerShell:**
+
+```powershell
+docker build -t ember-ghost-sh:local .
+$env:META_API_KEY = "YOUR_META_API_KEY"
+docker run --rm -it `
+  -e META_API_KEY `
+  -v "${HOME}:/home/ember" `
+  -v ember-ghost-state:/ember-state `
+  --add-host=host.docker.internal:host-gateway `
+  ember-ghost-sh:local --watch
 ```
 
 *(Note: Docker containers never include any personal API key or telemetry. Your key is forwarded only via process environment variables and your `$9.50` budget ledger persists locally inside the `ember-ghost-state` Docker volume.)*
@@ -237,7 +232,7 @@ Windows PowerShell/CMD cannot run Linux PTY/Bash shells natively. For the **full
 
 ### 5. macOS (Apple Silicon & Intel)
 
-- **Recommended (Full Linux Shell Experience):** Install [Docker Desktop for Mac](https://www.docker.com/products/docker-desktop/) (or [OrbStack](https://orbstack.dev/)) and run the **Linux / macOS (Docker)** commands above. The published GHCR image includes native `linux/arm64` builds for Apple Silicon (M1/M2/M3/M4) and `linux/amd64` for Intel Macs.
+- **Recommended (Full Linux Shell Experience):** Install [Docker Desktop for Mac](https://www.docker.com/products/docker-desktop/) (or [OrbStack](https://orbstack.dev/)) and run the **Linux / macOS (Docker)** commands above. The multi-stage [Dockerfile](Dockerfile) builds natively as `linux/arm64` on Apple Silicon (M1/M2/M3/M4) and `linux/amd64` on Intel Macs.
 - **Experimental Native Build (Homebrew + Bash 5+):** Because macOS ships `/bin/bash` 3.2 (which breaks `--wrap` Readline hooks) and BSD userland (`lsof`/`ifconfig`/`launchctl` instead of Linux `ss`/`ip`/`systemctl`), a native build requires Homebrew Bash 5+ **ahead** of `/bin` on `PATH` and only supports macOS/BSD commands (Linux-specific `/proc/mounts` FUSE detection and `systemd` probes are skipped automatically):
   ```bash
   # 1. Install Xcode Command Line Tools + Homebrew Bash 5 & tools

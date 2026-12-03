@@ -31,13 +31,13 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoDir = Split-Path -Parent $ScriptDir
-$DefaultImage = "ghcr.io/b-litljon/ember-ghost-sh:latest"
 $LocalImage = "ember-ghost-sh:local"
 $StateVolume = "ember-ghost-state"
 
 $TargetImage = $Image
 if ([string]::IsNullOrWhiteSpace($TargetImage)) {
     if ($Build) {
+        Write-Host "Building $LocalImage from Dockerfile..." -ForegroundColor Cyan
         & docker build -t $LocalImage $RepoDir
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $TargetImage = $LocalImage
@@ -45,24 +45,14 @@ if ([string]::IsNullOrWhiteSpace($TargetImage)) {
         & docker image inspect $LocalImage *> $null
         if ($LASTEXITCODE -eq 0) {
             $TargetImage = $LocalImage
+        } elseif (Test-Path (Join-Path $RepoDir "Dockerfile")) {
+            Write-Host "Building $LocalImage from Dockerfile (one-time build)..." -ForegroundColor Cyan
+            & docker build -t $LocalImage $RepoDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $TargetImage = $LocalImage
         } else {
-            & docker image inspect $DefaultImage *> $null
-            if ($LASTEXITCODE -eq 0) {
-                $TargetImage = $DefaultImage
-            } else {
-                & docker pull $DefaultImage
-                if ($LASTEXITCODE -eq 0) {
-                    $TargetImage = $DefaultImage
-                } elseif (Test-Path (Join-Path $RepoDir "Dockerfile")) {
-                    Write-Host "Could not pull $DefaultImage; building $LocalImage locally..." -ForegroundColor Yellow
-                    & docker build -t $LocalImage $RepoDir
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    $TargetImage = $LocalImage
-                } else {
-                    Write-Error "Could not pull $DefaultImage and no local Dockerfile was found."
-                    exit 1
-                }
-            }
+            Write-Error "Local image '$LocalImage' was not found and no Dockerfile was found (pass -Image <ref>)."
+            exit 1
         }
     }
 }
