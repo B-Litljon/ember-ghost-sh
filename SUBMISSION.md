@@ -1,6 +1,6 @@
-# Hackathon Submission Copy — `ember-ghost-sh`
+# Architecture & Engineering Deep Dive — `ember-ghost-sh`
 
-Ready-to-paste copy and verified metrics for the **Meta Muse Ember Hackathon** (deadline: December 2, 2026).
+Technical architecture, `muse-ember-1.0` caching economics, engineering tradeoffs, and verified benchmark metrics.
 
 ---
 
@@ -58,7 +58,7 @@ Most AI terminal tools fall into one of two traps:
   - **Pass Rate:** `14/14` (`100.0%` — Networking, System, Search, `[FILES]`, `[HIST]` multi-turn, Auto-Fix, Safety, and 5-Deep Dir Scout)
   - **Latency:** avg `1108ms` | p50 `963ms` | p95 `1950ms` | max `1970ms` (`539ms`–`555ms` on 5-deep Dir Scout tasks)
   - **Economics:** `$0.002248` total across all 14 tasks (`$0.1606` projected per `1,000` commands); up to `16,372 / 16,444` (`99.6%`) prompt cache hits in live `[HOME_SCOUT]` PTY sessions (`$0.000104` repeat turn)
-- **Automated & Live PTY Verification (`2026-11-30`):**
+- **Automated & Live PTY Verification (`2026-12-02`):**
   - `cargo check --all-targets` & `cargo clippy --all-targets -- -D warnings`: `0` warnings
-  - `cargo test`: `66 passed; 0 failed` (covering budget math/fail-closed locks, trigger gating, risk escalation, secret redaction, Scout allowlist, 5-deep BFS/FUSE/inode/200K-cliff guards, UTF-8 filenames, VT100/OSC parsing, narrow `y/N` overlays, `Alt+H` & `??` flows, and mock-HTTP benchmark)
+  - `cargo test`: `67 passed; 0 failed` (covering budget math/fail-closed locks, trigger gating, risk escalation, secret redaction, Scout allowlist, 5-deep BFS/FUSE/inode/200K-cliff guards, UTF-8 filenames, VT100/OSC parsing, container bashrc isolation, narrow `y/N` overlays, `Alt+H` & `??` flows, and mock-HTTP benchmark)
   - Live `muse-ember-1.0` `120x36` `tmux` PTY E2E (`Alt+E` wake, `7/7` 5-deep & cross-tree `cd` trials, `:scout` / `Alt+S`, `??` live probe + conceptual 0-probe, `Alt+H`, `Ctrl+T`, `Ctrl+F`, and `[DESTRUCTIVE]` `y/N` gate) passed `100%`.

@@ -332,14 +332,14 @@ Once your API key (or `--local` server) is configured, run through every core ca
    - Run `cd ../..` (`Enter`), then type `cd to ember-ghost-sh` -> wait for `⇥ cd .../ember-ghost-sh` -> **`Tab`** -> **`Enter`**.
    - Press **`Alt+S`** to cycle scout depth (`:scout 5` + `Enter` restores default depth `5` with `0` API calls).
 4. **Investigate safely with Read-Only Scout (`??`):**
-   - Live probe: `?? how many lines is src/wrap.rs` + **`Enter`** *(runs allowlisted `wc -l src/wrap.rs` and prints `2974` lines)*.
+   - Live probe: `?? how many lines is src/wrap.rs` + **`Enter`** *(runs allowlisted `wc -l src/wrap.rs` and prints `3001` lines)*.
    - Conceptual Q&A (`0` probes): `?? is it safe to unplug a usb drive after umount -l` + **`Enter`**.
 5. **Break down cryptic flags in plain English (`Alt+H`):**
    - Type `find . -maxdepth 2 -type f -size +10M` *(do **not** press `Enter`)* -> press **`Alt+H`** *(prints flag-by-flag card above your prompt; clear with `Ctrl+U`)*.
 6. **Ground a tool's local `--help` on demand (`Ctrl+T`):**
    - Type `use git worktree to list current worktrees` -> press **`Ctrl+T`** *(scrapes `git worktree --help` locally, synthesizes `git worktree list`)* -> **`Tab`** -> **`Enter`**.
 7. **Auto-fix a failed command from stderr (`Ctrl+F`):**
-   - Run `cargo clippy --all-target` (`Enter` — intentional typo fails) -> press **`Ctrl+F`** on the empty prompt -> **`Tab`** -> **`Enter`**.
+   - Run `git status --shortt` *(or `cargo clippy --all-target` on native Rust installs; `Enter` — intentional typo fails)* -> press **`Ctrl+F`** on the empty prompt -> **`Tab`** -> **`Enter`**.
 8. **Verify deterministic safety guardrails & secret scrubbing:**
    - Run `rm -rf ./target` (`Enter`) -> red `! [DESTRUCTIVE] y/N` gate blocks execution -> press **`n`** to cancel, then **`Ctrl+U`**.
    - Run `echo MODEL_API_KEY=sk-proj-demo1234567890abcdef` (`Enter`) -> inline toast confirms `scrubbed ... secret(s) from [HIST]`.
