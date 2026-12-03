@@ -47,20 +47,217 @@ flowchart LR
 
 ---
 
-## Prerequisites & Build / Install
+## Quickstart: Run Anywhere with Docker (Linux, macOS, Windows)
 
-- **OS:** Linux (tested on Fedora 44 with `bash`)
-- **Rust toolchain:** `rustc >= 1.88.0` (required by `ratatui 0.30.2`; verified with `rustc 1.100.0`)
-- **Optional:** `tmux` (for split-pane `ember-session` shell + monitor layout)
+Want to test `ember-ghost-sh` without installing Rust (`rustc >= 1.88.0`) or Linux system packages? Pull the prebuilt multi-arch (`linux/amd64` + `linux/arm64`) image from GitHub Container Registry or build from the repo's [Dockerfile](Dockerfile).
+
+> [!IMPORTANT]
+> **Container Differences & Non-Linux Limitations (Read Before Running)**
+>
+> - **What works identically inside Docker:** Inline ghost suggestions, `Alt+E` wake/sleep inside real `bash`, `Tab` / `Right Arrow` token peeling, 5-deep Auto Directory Scout (`cd` jumping across your real mounted Home folders), `??` read-only file/folder/git probes, `Alt+H` Teach Me cards, `Ctrl+T` `--help` grounding, `Ctrl+F` stderr auto-fix, `[DESTRUCTIVE]` `y/N` confirmation gates, secret scrubbing, and the split `tmux` + `--monitor` dashboard.
+> - **Container boundary to account for:** Your host Home folder (`~` on Linux/macOS or `C:\Users\<Name>` on Windows) is bind-mounted at `/home/ember` so file, folder, `git`, `rg`, `find`, and archive commands operate directly on your real files. However, **every command executes inside an isolated Debian Linux container userland** — OS-level commands (`systemctl`, `ps`, `kill`, `ss`, `ip`, `lsblk`, `apt`, or `nvidia-smi` without `--gpus all`) inspect or affect **only the container**, not your host Windows, macOS, or Linux OS, and host GUI applications cannot be launched from inside the container.
+> - **Destructive file safety:** Because `/home/ember` maps to your real host Home directory, confirming `y` on a `[DESTRUCTIVE]` file command (e.g., `rm -rf`) will delete real files in that mounted folder. Pass `--workdir-only` (or `-WorkdirOnly` on Windows) to restrict Docker's mount to only your current project folder.
+> - **Limitations on non-Linux hosts:** Natively, `ember-ghost-sh` depends on POSIX/Linux PTY control (`openpty`, `setsid`, `TIOCSCTTY`), Bash `>= 4.4` Readline hooks (`PS0`, `bind -x`, `READLINE_LINE`), `/proc/mounts` FUSE filtering, and Linux CLI tooling (`iproute2`, `systemd`, `procps`).
+>   - **Windows** cannot run the binary natively in PowerShell or CMD — use **WSL2** (recommended below for the full Linux experience on Windows) or **Docker Desktop**.
+>   - **macOS** ships Apple's legacy `/bin/bash` 3.2 (which lacks `PS0` and modern `READLINE_LINE` hooks) and BSD userland (`ifconfig`/`lsof`/`launchctl` instead of `ip`/`ss`/`systemctl`). Use **Docker Desktop** on macOS for the full Linux experience, or see the experimental Homebrew Bash 5+ native instructions below.
+
+### Linux / macOS / Windows Git Bash (Docker)
+
+**One-liner (zero repo clone required):**
 
 ```bash
-cd /path/to/ember-ghost-sh
-cargo build --release
+# Default 7-row TUI cockpit (mounts your Home folder at /home/ember; state persists in ember-ghost-state volume)
+docker run --rm -it \
+  -e META_API_KEY="YOUR_META_API_KEY" \
+  -v "$HOME:/home/ember" \
+  -v ember-ghost-state:/ember-state \
+  --add-host=host.docker.internal:host-gateway \
+  ghcr.io/b-litljon/ember-ghost-sh:latest
 
-# Install binary symlink onto PATH
+# Or start directly in transparent Alt+E bash mode (--watch) or split tmux + --monitor (stage):
+#   ... ghcr.io/b-litljon/ember-ghost-sh:latest --watch
+#   ... ghcr.io/b-litljon/ember-ghost-sh:latest stage
+```
+
+*(On Linux hosts, add `--user "$(id -u):$(id -g)"` so any files created inside your mounted `$HOME` keep your host UID/GID ownership — the helper script below handles this automatically.)*
+
+**Using the repo launcher script (`scripts/ember-docker.sh`):**
+
+```bash
+git clone https://github.com/B-Litljon/ember-ghost-sh.git
+cd ember-ghost-sh
+
+export META_API_KEY="YOUR_META_API_KEY"
+./scripts/ember-docker.sh              # 7-row TUI cockpit
+./scripts/ember-docker.sh --watch      # Real bash with Alt+E live ghost watching
+./scripts/ember-docker.sh stage        # Split tmux shell + live --monitor dashboard
+./scripts/ember-docker.sh --workdir-only --watch  # Mount only $PWD instead of full $HOME
+
+# Build locally from Dockerfile instead of pulling from GHCR:
+./scripts/ember-docker.sh --build --watch
+
+# Connect to a local Ollama / llama.cpp server running on your host machine:
+./scripts/ember-docker.sh --local --api-url http://host.docker.internal:11434 --watch
+```
+
+### Windows PowerShell (Docker Desktop)
+
+1. Install [Docker Desktop for Windows](https://www.docker.com/products/docker-desktop/) and ensure it is running (WSL2 backend enabled).
+2. Open **Windows Terminal (PowerShell)** and run:
+
+```powershell
+$env:META_API_KEY = "YOUR_META_API_KEY"
+
+# One-liner (mounts C:\Users\<You> to /home/ember inside the Linux container):
+docker run --rm -it `
+  -e META_API_KEY `
+  -v "${HOME}:/home/ember" `
+  -v ember-ghost-state:/ember-state `
+  --add-host=host.docker.internal:host-gateway `
+  ghcr.io/b-litljon/ember-ghost-sh:latest --watch
+```
+
+Or clone the repo and use the PowerShell helper (`scripts/ember-docker.ps1`):
+
+```powershell
+git clone https://github.com/B-Litljon/ember-ghost-sh.git
+cd ember-ghost-sh
+
+$env:META_API_KEY = "YOUR_META_API_KEY"
+.\scripts\ember-docker.ps1                   # 7-row TUI cockpit
+.\scripts\ember-docker.ps1 --watch           # Real bash with Alt+E live ghost watching
+.\scripts\ember-docker.ps1 stage             # Split tmux shell + live --monitor dashboard
+.\scripts\ember-docker.ps1 -WorkdirOnly --watch
+.\scripts\ember-docker.ps1 -Build --watch    # Build locally from Dockerfile
+```
+
+*(Note: Docker containers never include any personal API key or telemetry. Your key is forwarded only via process environment variables and your `$9.50` budget ledger persists locally inside the `ember-ghost-state` Docker volume.)*
+
+---
+
+## Start-to-Finish Native Setup by Operating System
+
+Native installation requires **`rustc >= 1.88.0`** (required by `ratatui 0.30.2`), **`bash >= 4.4`**, and a C linker (`gcc`/`cc`). No OpenSSL dev headers are needed (`reqwest` uses `rustls-tls`).
+
+### 1. Ubuntu / Debian / Linux Mint / Pop!_OS
+
+```bash
+# 1. Install build tools and recommended CLI utilities
+sudo apt update
+sudo apt install -y build-essential curl git ripgrep fd-find jq tmux iproute2 lsof procps
+
+# 2. Install Rust >= 1.88 via rustup (distro apt rustc is often older than 1.88)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+rustc --version   # verify >= 1.88.0
+
+# 3. Clone, compile, and install onto PATH
+git clone https://github.com/B-Litljon/ember-ghost-sh.git
+cd ember-ghost-sh
+cargo build --release
 mkdir -p ~/.local/bin
 ln -sf "$PWD/target/release/ember-ghost-sh" ~/.local/bin/ember-ghost-sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+
+# 4. Store your Meta Muse API key (0600 user-private; skip if using --local or --hf)
+mkdir -p ~/.config/ember-ghost-sh && chmod 700 ~/.config/ember-ghost-sh
+printf '%s' 'YOUR_META_API_KEY' > ~/.config/ember-ghost-sh/meta_api_key
+chmod 600 ~/.config/ember-ghost-sh/meta_api_key
+
+# 5. Launch or wire Alt+E into ~/.bashrc
+ember-ghost-sh --watch
+# Optional permanent Alt+E hotkey in normal bash:
+# echo 'eval "$(ember-ghost-sh --init bash)"' >> ~/.bashrc
 ```
+
+### 2. Fedora / RHEL / Rocky / AlmaLinux
+
+```bash
+# 1. Install build tools and recommended CLI utilities
+sudo dnf install -y gcc curl git ripgrep fd-find jq tmux iproute lsof procps-ng
+
+# 2. Install or update Rust >= 1.88 via rustup
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+rustc --version   # verify >= 1.88.0
+
+# 3. Clone, compile, and install onto PATH
+git clone https://github.com/B-Litljon/ember-ghost-sh.git
+cd ember-ghost-sh
+cargo build --release
+mkdir -p ~/.local/bin
+ln -sf "$PWD/target/release/ember-ghost-sh" ~/.local/bin/ember-ghost-sh
+
+# 4. Store your Meta Muse API key and run
+mkdir -p ~/.config/ember-ghost-sh && chmod 700 ~/.config/ember-ghost-sh
+printf '%s' 'YOUR_META_API_KEY' > ~/.config/ember-ghost-sh/meta_api_key
+chmod 600 ~/.config/ember-ghost-sh/meta_api_key
+
+ember-ghost-sh --watch
+```
+
+### 3. Arch Linux / Manjaro / EndeavourOS
+
+```bash
+# 1. Install build tools, rustup, and recommended CLI utilities
+sudo pacman -S --needed base-devel curl git ripgrep fd jq tmux iproute2 lsof procps-ng rustup
+rustup default stable
+rustc --version   # verify >= 1.88.0
+
+# 2. Clone, compile, and install onto PATH
+git clone https://github.com/B-Litljon/ember-ghost-sh.git
+cd ember-ghost-sh
+cargo build --release
+mkdir -p ~/.local/bin
+ln -sf "$PWD/target/release/ember-ghost-sh" ~/.local/bin/ember-ghost-sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+
+# 3. Store your Meta Muse API key and run
+mkdir -p ~/.config/ember-ghost-sh && chmod 700 ~/.config/ember-ghost-sh
+printf '%s' 'YOUR_META_API_KEY' > ~/.config/ember-ghost-sh/meta_api_key
+chmod 600 ~/.config/ember-ghost-sh/meta_api_key
+
+ember-ghost-sh --watch
+```
+
+### 4. Windows 10 / 11 — Full Native Linux Experience via WSL2 (Recommended on Windows)
+
+Windows PowerShell/CMD cannot run Linux PTY/Bash shells natively. For the **full unrestricted Linux experience** (with direct access to your Windows files under `/mnt/c/Users/<YourName>` and no Docker container isolation), use **WSL2 + Ubuntu**:
+
+1. Open **PowerShell as Administrator** and install WSL2 with Ubuntu:
+   ```powershell
+   wsl --install -d Ubuntu
+   ```
+2. Reboot if prompted, open **Ubuntu** from the Start menu (or Windows Terminal), and create your Linux username/password.
+3. Inside the **Ubuntu (WSL2)** terminal, follow the exact **Ubuntu / Debian** steps above (`apt install`, `rustup`, `cargo build --release`, `meta_api_key`).
+4. Navigate to your Windows home directory anytime via `cd /mnt/c/Users/<YourWindowsUsername>` (or run natively inside your WSL2 Linux home for fastest disk I/O).
+5. Prefer zero setup inside Windows Terminal without WSL2 Ubuntu packages? Use the **Windows PowerShell (Docker Desktop)** flow in the Quickstart above (keeping the container differences in mind).
+
+### 5. macOS (Apple Silicon & Intel)
+
+- **Recommended (Full Linux Shell Experience):** Install [Docker Desktop for Mac](https://www.docker.com/products/docker-desktop/) (or [OrbStack](https://orbstack.dev/)) and run the **Linux / macOS (Docker)** commands above. The published GHCR image includes native `linux/arm64` builds for Apple Silicon (M1/M2/M3/M4) and `linux/amd64` for Intel Macs.
+- **Experimental Native Build (Homebrew + Bash 5+):** Because macOS ships `/bin/bash` 3.2 (which breaks `--wrap` Readline hooks) and BSD userland (`lsof`/`ifconfig`/`launchctl` instead of Linux `ss`/`ip`/`systemctl`), a native build requires Homebrew Bash 5+ **ahead** of `/bin` on `PATH` and only supports macOS/BSD commands (Linux-specific `/proc/mounts` FUSE detection and `systemd` probes are skipped automatically):
+  ```bash
+  # 1. Install Xcode Command Line Tools + Homebrew Bash 5 & tools
+  xcode-select --install
+  brew install bash git ripgrep fd jq tmux
+
+  # 2. Ensure Homebrew Bash 5+ precedes /bin/bash on PATH (Apple Silicon: /opt/homebrew/bin; Intel: /usr/local/bin)
+  export PATH="/opt/homebrew/bin:$PATH"
+  bash --version    # must show GNU bash, version 5.x (NOT 3.2)
+
+  # 3. Install Rust >= 1.88, clone, and build
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+  source "$HOME/.cargo/env"
+  git clone https://github.com/B-Litljon/ember-ghost-sh.git
+  cd ember-ghost-sh
+  cargo build --release
+
+  # 4. Run using your API key (in Terminal.app/iTerm2, enable "Use Option as Meta key" so Alt+E / Alt+H work)
+  META_API_KEY="YOUR_META_API_KEY" ./target/release/ember-ghost-sh --watch
+  ```
 
 ---
 

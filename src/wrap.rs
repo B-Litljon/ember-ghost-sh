@@ -348,7 +348,9 @@ fn render_wrapper_rc(nonce: &str, line_file: &str, state_file: &str, msg_file: &
         r#"if shopt -q login_shell 2>/dev/null; then
     [[ -f /etc/profile ]] && source /etc/profile
 fi
-if [[ -f ~/.bashrc ]]; then
+if [[ "${{EMBER_SKIP_USER_BASHRC:-0}}" == "1" ]]; then
+    [[ -f /etc/ember.bashrc ]] && source /etc/ember.bashrc
+elif [[ -f ~/.bashrc ]]; then
     source ~/.bashrc
 elif [[ -f /etc/bashrc ]]; then
     source /etc/bashrc
@@ -2988,5 +2990,12 @@ mod tests {
         let narrow = format_destructive_confirm_overlay("recursive/force delete", 12);
         assert!(narrow.chars().count() <= 12);
         assert!(narrow.contains("y/N"), "12-col overlay lost y/N: {narrow:?}");
+    }
+
+    #[test]
+    fn wrapper_rc_supports_container_bashrc_isolation() {
+        let rc = render_wrapper_rc("nonce123", "/tmp/line", "/tmp/state", "/tmp/msg");
+        assert!(rc.contains("EMBER_SKIP_USER_BASHRC"));
+        assert!(rc.contains("/etc/ember.bashrc"));
     }
 }

@@ -1,0 +1,11 @@
+.git
+.github
+target
+.env
+.env.*
+*api_key*
+*token*
+budget*.json
+trace*.jsonl
+panic.log
+bench-local.md

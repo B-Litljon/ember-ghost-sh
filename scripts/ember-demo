@@ -59,8 +59,11 @@ BIN="$HOME/.local/bin/ember-ghost-sh"
 if [[ ! -x "$BIN" ]]; then
     BIN="$WORKDIR/target/release/ember-ghost-sh"
 fi
+if [[ ! -x "$BIN" ]] && command -v ember-ghost-sh >/dev/null 2>&1; then
+    BIN="$(command -v ember-ghost-sh)"
+fi
 if [[ ! -x "$BIN" ]]; then
-    echo "ember-demo: binary not found at $BIN (run cargo build --release)" >&2
+    echo "ember-demo: binary not found (run cargo build --release or put ember-ghost-sh on PATH)" >&2
     exit 1
 fi
 
@@ -101,7 +104,9 @@ fi
 (
     umask 077
     cat > "$DEMO_RC" <<EOF
-if [[ -f ~/.bashrc ]]; then
+if [[ "\${EMBER_SKIP_USER_BASHRC:-0}" == "1" ]]; then
+    [[ -f /etc/ember.bashrc ]] && source /etc/ember.bashrc
+elif [[ -f ~/.bashrc ]]; then
     source ~/.bashrc
 fi
 
@@ -126,12 +131,20 @@ if [[ "$RESET" -eq 1 ]] && tmux has-session -t "$SESSION" 2>/dev/null; then
     tmux kill-session -t "$SESSION"
 fi
 
+if [[ -n "${EMBER_START_DIR:-}" ]]; then
+    START_DIR="$EMBER_START_DIR"
+elif [[ -f "$WORKDIR/Cargo.toml" && "$PWD" == "$WORKDIR" ]]; then
+    START_DIR="$WORKDIR"
+else
+    START_DIR="$PWD"
+fi
+
 if ! tmux has-session -t "$SESSION" 2>/dev/null; then
     TOP_CMD=$(printf 'env PROMPT_USERHOST=ember PROMPT_SEPARATOR=: PROMPT_DIRECTORY=%q PROMPT_COLOR=32 PROMPT_DIR_COLOR=34 PROMPT_HIGHLIGHT=1 bash_color_prompt_force=1 HISTFILE=/dev/null bash --rcfile %q -i' '\W' "$DEMO_RC")
     MON_CMD=$(printf '%q ' "${MON_ARGS[@]}")
 
-    tmux new-session -d -s "$SESSION" -c "$WORKDIR" -x 120 -y 36 "$TOP_CMD"
-    tmux split-window -v -l 16 -t "$SESSION:0" -c "$WORKDIR" "$MON_CMD"
+    tmux new-session -d -s "$SESSION" -c "$START_DIR" -x 120 -y 36 "$TOP_CMD"
+    tmux split-window -v -l 16 -t "$SESSION:0" -c "$START_DIR" "$MON_CMD"
     tmux set-option -t "$SESSION" mouse on
     tmux set-option -t "$SESSION" status-style "bg=#161b22,fg=#8b949e"
     tmux set-option -t "$SESSION" status-left "#[fg=#0d1117,bg=#3fb950,bold] $SESSION [$BADGE] #[default] "
